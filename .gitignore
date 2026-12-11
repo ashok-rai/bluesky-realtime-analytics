@@ -1,0 +1,28 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+
+# Environment / secrets
+.env
+
+# Data artifacts (keep directories, ignore collected data)
+data/raw/*.jsonl
+data/processed/*
+!data/processed/.gitkeep
+
+# Logs and temp files
+logs/
+*.log
+.DS_Store
+
+# Pipeline state and local outputs
+state/
+*.parquet
+*.jsonl.gz
+
+# Notebook backups with outputs (commit stripped notebooks only; e.g. use nbstripout)
+notebooks/*.original.ipynb

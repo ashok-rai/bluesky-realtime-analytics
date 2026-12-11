@@ -1,0 +1,7 @@
+websockets>=12,<16
+jupyterlab>=4.2
+ipykernel>=6.29
+pandas>=2.2
+pyarrow>=15.0
+python-dotenv>=1.0
+pytest>=8.0
