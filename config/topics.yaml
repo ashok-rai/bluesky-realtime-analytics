@@ -1,0 +1,34 @@
+# Deterministic topic rules (case-insensitive).
+# A post gets every topic whose hashtag (without '#') or keyword (whole word/phrase) matches.
+# Posts matching no topic are labelled "other".
+topics:
+  politics:
+    hashtags: [politics, election, trump, democrats, republicans, congress, uspol, ukpolitics, eupolitics, vote]
+    keywords: [politics, election, president, senate, congress, parliament, government, democrats, republicans, trump, biden, minister, vote, voting]
+  tech_ai:
+    hashtags: [ai, tech, technology, programming, python, opensource, machinelearning, llm, chatgpt, coding, dev]
+    keywords: [artificial intelligence, ai, machine learning, llm, chatgpt, openai, software, programming, developer, python, javascript, startup, tech]
+  sports:
+    hashtags: [nfl, nba, mlb, nhl, football, soccer, f1, formula1, cricket, tennis, sports, premierleague]
+    keywords: [football, soccer, basketball, baseball, hockey, tennis, cricket, nfl, nba, mlb, nhl, match, goal, playoffs, championship]
+  music:
+    hashtags: [music, nowplaying, newmusic, hiphop, jazz, rock, metal, kpop, spotify]
+    keywords: [music, song, album, concert, band, playlist, singer, guitar, spotify]
+  gaming:
+    hashtags: [gaming, videogames, gamedev, indiegame, nintendo, playstation, xbox, steam, twitch]
+    keywords: [gaming, video game, videogame, nintendo, playstation, xbox, steam, gamer, twitch]
+  news:
+    hashtags: [news, breakingnews, breaking]
+    keywords: [breaking, news, reported, report, headline, journalist]
+  science:
+    hashtags: [science, space, astronomy, physics, biology, research, academicsky, scicomm]
+    keywords: [science, research, study, scientists, nasa, space, physics, biology, astronomy]
+  art:
+    hashtags: [art, artist, illustration, drawing, painting, photography, digitalart, artsky]
+    keywords: [art, artist, drawing, painting, illustration, photography, sketch]
+  climate:
+    hashtags: [climate, climatechange, climatecrisis, environment, sustainability]
+    keywords: [climate, global warming, emissions, carbon, renewable, environment, wildfire, flooding]
+  entertainment:
+    hashtags: [movies, film, tv, netflix, anime, books, booksky]
+    keywords: [movie, film, series, netflix, episode, anime, book, novel, actor]
