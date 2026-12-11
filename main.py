@@ -9,18 +9,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import os
 from pathlib import Path
 
-from dotenv import load_dotenv
-
+from src.config import load_settings
 from src.ingestion.jetstream_client import (
-    DEFAULT_HOST,
     append_jsonl,
     build_subscription_url,
     event_statistics,
     receive_events,
 )
+from src.logging_setup import configure_logging
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = PROJECT_ROOT / "data" / "raw" / "bluesky_events.jsonl"
@@ -38,8 +36,8 @@ def parse_args() -> argparse.Namespace:
 
 
 async def run(duration: float, max_events: int, output: Path) -> dict[str, int]:
-    host = os.getenv("JETSTREAM_HOST", DEFAULT_HOST)
-    url = build_subscription_url(host=host)
+    settings = load_settings()
+    url = build_subscription_url(host=settings.jetstream_host, collections=settings.collections)
     logging.getLogger(__name__).info("Subscribing to %s", url)
 
     events = await receive_events(url, max_events=max_events, duration_s=duration)
@@ -51,11 +49,7 @@ async def run(duration: float, max_events: int, output: Path) -> dict[str, int]:
 
 
 def main() -> None:
-    load_dotenv()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(load_settings().log_level)
     args = parse_args()
     try:
         stats = asyncio.run(run(args.duration, args.max_events, args.output))
