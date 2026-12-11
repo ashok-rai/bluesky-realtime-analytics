@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +34,16 @@ SUBSCRIBE_PATH = "/xrpc/network.bsky.jetstream.subscribeEvents"
 SUBPROTOCOL = "xrpc.v1.json"
 
 VALID_OPERATIONS = {"create", "update", "delete"}
+
+# Collections subscribed to by default in the pipeline worker. Likes and
+# reposts are engagement records pointing at posts via record.subject.
+DEFAULT_COLLECTIONS = (
+    "app.bsky.feed.post",
+    "app.bsky.feed.like",
+    "app.bsky.feed.repost",
+)
+POST_COLLECTION = "app.bsky.feed.post"
+ENGAGEMENT_COLLECTIONS = ("app.bsky.feed.like", "app.bsky.feed.repost")
 
 
 @dataclass
@@ -72,6 +84,115 @@ def build_subscription_url(
     return f"wss://{host}{SUBSCRIBE_PATH}?{query}"
 
 
+def backoff_delay(
+    attempt: int,
+    initial: float = 1.0,
+    maximum: float = 60.0,
+    rng: random.Random | None = None,
+) -> float:
+    """Full-jitter exponential backoff: uniform(0, min(maximum, initial*2**(attempt-1)))."""
+    cap = min(maximum, initial * (2 ** (attempt - 1)))
+    return (rng or random).uniform(0, cap)
+
+
+@dataclass
+class IngestionMetrics:
+    """Counters accumulated over a streaming session."""
+
+    received: int = 0
+    invalid_json: int = 0
+    reconnects: int = 0
+    duplicates_skipped: int = 0
+    last_seq: int | None = None
+
+
+async def stream_events(
+    host: str,
+    collections: Iterable[str],
+    *,
+    start_cursor: int | None = None,
+    stop_event: asyncio.Event | None = None,
+    metrics: IngestionMetrics | None = None,
+    max_reconnects: int | None = None,
+    open_timeout: float = 20.0,
+    ping_interval: float = 20.0,
+    ping_timeout: float = 20.0,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yield decoded Jetstream envelopes, reconnecting on failures.
+
+    On every (re)connect the URL carries ``cursor`` = ``metrics.last_seq``
+    (or ``start_cursor`` for the first connect); because the server cursor
+    is inclusive, frames whose ``payload.seq <= last_seq`` are skipped and
+    counted as duplicates. Undecodable frames are counted, never raised.
+    ``max_reconnects=None`` retries forever. Stops promptly when
+    ``stop_event`` is set. ``asyncio.CancelledError`` propagates.
+    """
+    metrics = metrics if metrics is not None else IngestionMetrics()
+    attempt = 0
+
+    while stop_event is None or not stop_event.is_set():
+        cursor = metrics.last_seq if metrics.last_seq is not None else start_cursor
+        url = build_subscription_url(host=host, collections=collections, cursor=cursor)
+        got_frame = False
+        try:
+            async with websockets.connect(
+                url,
+                subprotocols=[SUBPROTOCOL],
+                open_timeout=open_timeout,
+                ping_interval=ping_interval,
+                ping_timeout=ping_timeout,
+            ) as ws:
+                logger.info("Connected to %s", url)
+                while stop_event is None or not stop_event.is_set():
+                    try:
+                        # Race recv against the stop flag so shutdown never
+                        # blocks on a quiet socket.
+                        frame = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    got_frame = True
+                    try:
+                        envelope = json.loads(frame)
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        metrics.invalid_json += 1
+                        logger.warning("Skipping undecodable frame: %s", exc)
+                        continue
+                    if not isinstance(envelope, dict):
+                        metrics.invalid_json += 1
+                        continue
+                    seq = envelope.get("payload", {}).get("seq") if isinstance(envelope.get("payload"), dict) else None
+                    if isinstance(seq, int):
+                        if metrics.last_seq is not None and seq <= metrics.last_seq:
+                            metrics.duplicates_skipped += 1
+                            continue
+                        metrics.last_seq = seq
+                    metrics.received += 1
+                    yield envelope
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # connection closed, refused, DNS, etc.
+            if stop_event is not None and stop_event.is_set():
+                return
+            metrics.reconnects += 1
+            if got_frame:
+                attempt = 0  # connection was healthy until it dropped
+            attempt += 1
+            if max_reconnects is not None and attempt > max_reconnects:
+                logger.error("Giving up after %d reconnect attempts: %s", attempt, exc)
+                return
+            delay = backoff_delay(attempt)
+            logger.warning("Connection dropped (%s); reconnecting in %.1fs", exc, delay)
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(delay)
+        else:
+            return  # stop_event set: leave the generator cleanly
+
+
 async def receive_events(
     url: str,
     max_events: int,
@@ -85,13 +206,13 @@ async def receive_events(
     """Collect raw Jetstream event envelopes.
 
     Stops when ``max_events`` is reached or ``duration_s`` seconds elapse,
-    whichever comes first. Reconnects on dropped connections with linear
-    backoff, bounded by ``max_reconnects``. Returns whatever was received,
-    even if fewer than ``max_events``.
+    whichever comes first. Reconnects on dropped connections with
+    exponential backoff (``backoff_delay``), bounded by ``max_reconnects``.
+    Returns whatever was received, even if fewer than ``max_events``.
     """
     events: list[dict[str, Any]] = []
     deadline = asyncio.get_event_loop().time() + duration_s
-    attempts = 0
+    attempt = 0
 
     while len(events) < max_events:
         remaining = deadline - asyncio.get_event_loop().time()
@@ -105,7 +226,7 @@ async def receive_events(
                 ping_interval=ping_interval,
                 ping_timeout=ping_timeout,
             ) as ws:
-                attempts = 0
+                attempt = 0
                 logger.info("Connected to %s", url)
                 while len(events) < max_events:
                     remaining = deadline - asyncio.get_event_loop().time()
@@ -122,13 +243,16 @@ async def receive_events(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # connection closed, refused, DNS, etc.
-            attempts += 1
-            if attempts > max_reconnects:
-                logger.error("Giving up after %d reconnect attempts: %s", attempts, exc)
+            attempt += 1
+            if attempt > max_reconnects:
+                logger.error("Giving up after %d reconnect attempts: %s", attempt, exc)
                 break
-            delay = min(2.0 * attempts, 10.0)
+            delay = backoff_delay(attempt)
             logger.warning("Connection dropped (%s); reconnecting in %.1fs", exc, delay)
-            await asyncio.sleep(delay)
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(delay, remaining))
 
     logger.info("Collected %d events", len(events))
     return events
@@ -175,11 +299,17 @@ def parse_event(raw: str | dict[str, Any]) -> ParsedEvent:
     record = payload.get("record") if isinstance(payload.get("record"), dict) else None
     text = record.get("text") if record else None
 
+    # Real v2 envelopes carry no top-level "cursor"; payload.seq is the
+    # resume key accepted by ?cursor=N (inclusive, at-least-once).
+    cursor = envelope.get("cursor")
+    if cursor is None:
+        cursor = payload.get("seq")
+
     return ParsedEvent(
         valid=True,
         did=payload.get("did"),
         seq=payload.get("seq"),
-        cursor=envelope.get("cursor"),
+        cursor=cursor,
         time=_parse_time(payload.get("time")),
         kind=kind,
         operation=operation,
@@ -190,12 +320,27 @@ def parse_event(raw: str | dict[str, Any]) -> ParsedEvent:
     )
 
 
-def validate_event(raw: dict[str, Any]) -> bool:
+def record_uri(payload: dict[str, Any]) -> str:
+    """Return the AT-URI identifying the record a commit payload touches."""
+    return f"at://{payload.get('did')}/{payload.get('collection')}/{payload.get('rkey')}"
+
+
+def event_key(payload: dict[str, Any]) -> str:
+    """Idempotency key for a commit event: uri|operation|rev."""
+    return f"{record_uri(payload)}|{payload.get('operation')}|{payload.get('rev')}"
+
+
+def validate_event(
+    raw: dict[str, Any],
+    collections: Iterable[str] = (POST_COLLECTION,),
+) -> bool:
     """Check that a raw envelope satisfies the NB01 field requirements.
 
     Valid means: payload is a commit event with ``did``, ``seq``, parseable
-    ``time``, ``collection == app.bsky.feed.post``, a known ``operation`` and
-    ``rkey``. ``create``/``update`` must carry a ``record``; ``delete`` may not.
+    ``time``, ``collection`` in ``collections``, a known ``operation`` and
+    ``rkey``. ``create``/``update`` must carry a ``record``; ``delete`` may
+    not. Like/repost create/update additionally require
+    ``record.subject.uri`` — that URI is the only link to the target post.
     """
     payload = raw.get("payload")
     if not isinstance(payload, dict):
@@ -204,15 +349,22 @@ def validate_event(raw: dict[str, Any]) -> bool:
         return False
     if _parse_time(payload.get("time")) is None:
         return False
-    if payload.get("collection") != "app.bsky.feed.post":
+    collection = payload.get("collection")
+    if collection not in collections:
         return False
     operation = payload.get("operation")
     if operation not in VALID_OPERATIONS:
         return False
     if not payload.get("rkey"):
         return False
-    if operation in {"create", "update"} and not isinstance(payload.get("record"), dict):
-        return False
+    record = payload.get("record")
+    if operation in {"create", "update"}:
+        if not isinstance(record, dict):
+            return False
+        if collection in ENGAGEMENT_COLLECTIONS:
+            subject = record.get("subject")
+            if not isinstance(subject, dict) or not isinstance(subject.get("uri"), str):
+                return False
     return True
 
 
@@ -260,8 +412,12 @@ def event_statistics(events: Iterable[dict[str, Any]]) -> dict[str, int]:
             stats["other_kind"] += 1
         if parsed.operation in VALID_OPERATIONS:
             stats[parsed.operation] += 1
-        if not validate_event(raw):
+        if parsed.collection:
+            short = parsed.collection.rsplit(".", 1)[-1]
+            stats[short] = stats.get(short, 0) + 1
+        if not validate_event(raw, DEFAULT_COLLECTIONS):
             stats["invalid"] += 1
-        elif parsed.operation != "delete" and parsed.text is None:
+        elif (parsed.collection == POST_COLLECTION
+              and parsed.operation != "delete" and parsed.text is None):
             stats["missing_text"] += 1
     return stats
