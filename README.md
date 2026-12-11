@@ -3,12 +3,11 @@
 Academic/portfolio project: an end-to-end cloud data pipeline that answers
 **"How do trending topics and user engagement on Bluesky evolve over time?"**
 
-NB01 (this milestone) builds the local development foundation: a reproducible
-Python environment and a working connection to the Bluesky Jetstream v2
-firehose that collects live `app.bsky.feed.post` commit events into JSONL.
-
-Later phases will land the data in Google Cloud Storage, model it in
-BigQuery, analyse it with SQL, and visualise it in a Streamlit dashboard.
+The pipeline tails the Bluesky Jetstream v2 firehose (posts, likes, reposts),
+writes immutable gzipped JSONL micro-batches, transforms them into Parquet
+tables (`posts`, `engagement_events`), and tracks progress in a local state
+manifest. GCS upload support is implemented (code-ready, not yet provisioned);
+BigQuery loading and a Streamlit dashboard are planned next.
 
 ## Analytical objectives
 
@@ -16,152 +15,167 @@ BigQuery, analyse it with SQL, and visualise it in a Streamlit dashboard.
 2. **Engagement** — likes, reposts and replies.
 3. **Activity patterns** — posting peaks by hour and day.
 
-## Target architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-    JS[Bluesky Jetstream<br/>WebSocket firehose] --> ING[Python asyncio<br/>ingestion client]
-    ING --> PROC[Python processing<br/>pandas / pyarrow]
-    PROC --> GCS[(Google Cloud Storage<br/>raw JSONL / Parquet)]
-    GCS --> BQ[(BigQuery)]
-    BQ --> SQL[SQL analytics]
-    SQL --> ST[Streamlit dashboard]
+    JS[Bluesky Jetstream<br/>WebSocket firehose] --> ING[stream_events<br/>async generator]
+    ING --> BAT[run_batches<br/>time/size micro-batches]
+    BAT --> RAW[raw JSONL.gz<br/>local or gs://bucket/raw/]
+    RAW --> PROC[transform_events<br/>pandas / pyarrow]
+    PROC --> PQ[processed Parquet<br/>local or gs://bucket/processed/]
+    PQ --> BQ[(BigQuery — planned)]
+    BQ --> ST[Streamlit dashboard — planned]
 ```
 
-Only the Jetstream → Python ingestion stage is implemented in NB01.
-The cloud stages are documented in
-[docs/project_architecture.md](docs/project_architecture.md) as future work.
+A `state/` directory (gitignored) holds `cursor.json` (last processed
+`payload.seq`, used for resume via `?cursor=N`) and `batches.jsonl`, an
+append-only batch manifest (`raw_written` → `raw_uploaded` → `processed` /
+`failed`).
 
 ## Technology stack
 
 | Layer | Technology |
 |---|---|
-| Language | Python 3.11+ |
+| Language | Python 3.13 |
 | Streaming | `websockets` + `asyncio` (Jetstream v2, subprotocol `xrpc.v1.json`) |
-| Storage format | JSONL (raw), Parquet planned |
+| Storage format | gzip JSONL (raw), Parquet (processed) |
 | Dataframes | pandas, pyarrow |
 | Notebooks | JupyterLab (`ipykernel`) |
 | Testing | pytest |
-| Config | python-dotenv |
-| Cloud (later) | GCS, BigQuery, Cloud Run |
+| Config | python-dotenv, PyYAML topic rules |
+| Cloud | google-cloud-storage, google-cloud-bigquery (code-ready, unverified — nothing provisioned) |
 
 ## Project structure
 
 ```
 bluesky-realtime-analytics/
+├── config/
+│   └── topics.yaml          # hashtag/keyword -> topic rules
+├── src/
+│   ├── config.py            # Settings dataclass, env loading, validation
+│   ├── logging_setup.py     # UTC logging, idempotent
+│   ├── state.py             # cursor.json + batches.jsonl manifest
+│   ├── storage.py           # local/GCS object storage (immutable writes)
+│   ├── processing.py        # envelopes -> posts/engagement Parquet
+│   ├── pipeline.py          # worker: run | process | retry-failed
+│   └── ingestion/
+│       ├── jetstream_client.py
+│       └── batcher.py
+├── data/
+│   ├── raw/                 # bluesky_events.jsonl + raw/year=.../*.jsonl.gz
+│   └── processed/           # processed/<table>/dt=YYYY-MM-DD/*.parquet
+├── state/                   # cursor.json, batches.jsonl (gitignored)
+├── tests/
+│   ├── fixtures/sample_events.jsonl
+│   └── test_*.py            # offline unit tests, mocked GCS
 ├── notebooks/
 │   └── NB01_environment_setup.ipynb
-├── src/
-│   └── ingestion/
-│       ├── __init__.py
-│       └── jetstream_client.py
-├── data/
-│   ├── raw/            # bluesky_events.jsonl (gitignored)
-│   └── processed/
-├── logs/
-├── tests/
-│   └── test_jetstream.py
-├── docs/
-│   └── project_architecture.md
+├── docs/project_architecture.md
 ├── .env.example
-├── .gitignore
-├── requirements.txt
+├── requirements.txt         # runtime, pinned
+├── requirements-dev.txt     # + pytest, jupyterlab, ipykernel
 ├── README.md
-└── main.py
+└── main.py                  # one-shot collector (kept working)
 ```
 
 ## Installation
 
-### macOS / Linux
-
 ```bash
 cd bluesky-realtime-analytics
 python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+source venv/bin/activate          # Windows: venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt   # or requirements.txt for runtime only
 python -m ipykernel install --user --name bluesky-analytics \
     --display-name "Python (Bluesky Analytics)"
 ```
 
-### Windows (PowerShell)
+All commands run from the project root. Copy `.env.example` to `.env` to
+override defaults — no credentials are needed for the local backend.
 
-```powershell
-cd bluesky-realtime-analytics
-py -m venv venv
-venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python -m ipykernel install --user --name bluesky-analytics `
-    --display-name "Python (Bluesky Analytics)"
-```
+## Configuration
 
-All commands run from the project root. Copy `.env.example` to `.env` if you
-want to override the default Jetstream host — no credentials are needed.
+Environment variables (see `.env.example`): `JETSTREAM_HOST`,
+`JETSTREAM_COLLECTIONS` (comma-separated), `BATCH_SECONDS`,
+`BATCH_MAX_EVENTS`, `STORAGE_BACKEND` (`local`|`gcs`), `DATA_DIR`,
+`STATE_DIR`, `GCS_BUCKET`, `GCP_PROJECT`, `BQ_DATASET`, `TOPICS_FILE`,
+`LOG_LEVEL`.
+
+For `STORAGE_BACKEND=gcs`, authenticate with Application Default
+Credentials (`gcloud auth application-default login`) and set
+`GCS_BUCKET`. The GCS path is implemented and unit-tested with mocks; it
+has not been run against real cloud resources yet.
 
 ## Usage
 
-### NB01 notebook
+### Pipeline worker
 
 ```bash
-jupyter lab
-# open notebooks/NB01_environment_setup.ipynb
-# select kernel: "Python (Bluesky Analytics)"
+python -m src.pipeline run                  # until SIGINT/SIGTERM
+python -m src.pipeline run --duration 300   # bounded run
+python -m src.pipeline process --raw-file data/raw/.../BATCH.jsonl.gz
+python -m src.pipeline retry-failed         # reprocess failed batches
 ```
 
-### Command-line collector
+`run` streams events, flushes a batch every `BATCH_SECONDS` or
+`BATCH_MAX_EVENTS`, writes `raw/year=YYYY/month=MM/day=DD/hour=HH/<batch_id>.jsonl.gz`,
+transforms it to `processed/posts` and `processed/engagement_events`
+Parquet partitioned by `dt=YYYY-MM-DD`, saves the resume cursor, and logs
+one metrics line per batch. SIGINT/SIGTERM flushes the current batch.
+Restarts resume from `state/cursor.json` (inclusive cursor — duplicates
+are skipped).
+
+### One-shot collector
 
 ```bash
 python main.py --duration 60 --max-events 100
 ```
 
-Appends raw event envelopes to `data/raw/bluesky_events.jsonl` and prints
-collection statistics. Stops at whichever limit is hit first.
+Appends raw envelopes to `data/raw/bluesky_events.jsonl` and prints
+collection statistics.
 
 ### Tests
 
 ```bash
-pytest tests/ -v
+pytest -q
 ```
 
-All tests are offline; no live Bluesky connection is required.
+45 tests, all offline (GCS client mocked). No live connection required.
 
-## Example output
+## Example metrics line
 
 ```
-=== Collection statistics ===
-         total: 100
-        create: 99
-        update: 1
-        delete: 0
-    other_kind: 0
-       invalid: 0
-  missing_text: 4
-       written: 100
+batch=20261211T231315Z-28556832315-28556840875 events=7216 rate=360.7/s \
+  collections={'like': 5463, 'repost': 908, 'post': 845} invalid=0 \
+  reconnects=0 dup=0 last_seq=28556840875
 ```
-
-(`update`/`delete` counts are typically low — deletes are rare and updates
-of `app.bsky.feed.post` records are uncommon.)
 
 ## Known limitations
 
-- **At-least-once delivery**: Jetstream may redeliver events after a
-  reconnect (cursor resume is inclusive). Downstream processing must be
-  idempotent — key on the record's `at://` URI and `seq`. NB01 does not
-  deduplicate.
-- Only `app.bsky.feed.post` commit events are collected; likes/reposts
-  (engagement) arrive in later milestones.
-- Raw JSONL append only — no schema enforcement, compaction, or Parquet yet.
-- Reconnects are bounded (3 attempts, linear backoff); there is no
-  cursor-based resume across restarts yet.
-- Google Cloud is not configured in NB01.
+- **At-least-once delivery**: the inclusive `?cursor=N` resume can redeliver
+  events; consumers dedup by `at://` URI + operation + rev (`event_key`) and
+  by `seq`. Handled in `stream_events` and `transform_events`.
+- Engagement joins: most like/repost subjects point at posts created before
+  observation began (~1% match observed), so engagement-by-topic covers only
+  matched subjects.
+- Topic rules are simple keyword/hashtag matching — most posts fall into
+  `other` (~87% observed).
+- Cursor may advance past a batch whose *processing* failed (raw file is
+  already durable); `retry-failed` reprocesses it from the raw file.
+- Deletes of likes/reposts carry no record, so unlikes can only be matched
+  to previously seen creates downstream.
+- GCS and BigQuery code paths are mock-tested only — no cloud resources
+  provisioned or verified yet.
+- BigQuery load/MERGE, SQL views, dashboard, and Docker deployment are
+  planned milestones (see `PROJECT_PLAN.md`).
 
 ## Roadmap
 
-| Notebook | Scope |
-|---|---|
-| **NB01** | Environment + first Jetstream connection (this repo state) |
-| NB02 | Event exploration & data schema design |
-| NB03 | Processing → Parquet → GCS ingestion |
-| NB04 | BigQuery modelling + SQL analytics |
-| NB05 | Streamlit dashboard + Cloud Run deployment |
+| Milestone | Scope | Status |
+|---|---|---|
+| M1–M4 | Config, reliable ingestion, storage, transform | Done |
+| M5 | BigQuery load + MERGE + SQL views | Planned |
+| M6 | Streamlit dashboard | Planned |
+| M7–M9 | Pipeline hardening, Docker/deploy, CI | Planned |
 
-See [docs/project_architecture.md](docs/project_architecture.md) for details.
+See `PROJECT_PLAN.md` for the full milestone plan.
