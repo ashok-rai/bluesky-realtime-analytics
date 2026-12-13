@@ -4,10 +4,11 @@ Academic/portfolio project: an end-to-end cloud data pipeline that answers
 **"How do trending topics and user engagement on Bluesky evolve over time?"**
 
 The pipeline tails the Bluesky Jetstream v2 firehose (posts, likes, reposts),
-writes immutable gzipped JSONL micro-batches, transforms them into Parquet
-tables (`posts`, `engagement_events`), and tracks progress in a local state
-manifest. GCS upload support is implemented (code-ready, not yet provisioned);
-BigQuery loading and a Streamlit dashboard are planned next.
+writes immutable gzipped JSONL micro-batches to Google Cloud Storage, transforms
+them into Parquet tables (`posts`, `engagement_events`), and uploads those to
+GCS as well. Progress is tracked in a local batch manifest with cursor-based
+resume. BigQuery loading, SQL analytics and a Streamlit dashboard are the next
+phases (developed separately).
 
 ## Analytical objectives
 
@@ -21,11 +22,11 @@ BigQuery loading and a Streamlit dashboard are planned next.
 flowchart LR
     JS[Bluesky Jetstream<br/>WebSocket firehose] --> ING[stream_events<br/>async generator]
     ING --> BAT[run_batches<br/>time/size micro-batches]
-    BAT --> RAW[raw JSONL.gz<br/>local or gs://bucket/raw/]
+    BAT --> RAW[raw JSONL.gz<br/>gs://bucket/raw/]
     RAW --> PROC[transform_events<br/>pandas / pyarrow]
-    PROC --> PQ[processed Parquet<br/>local or gs://bucket/processed/]
-    PQ --> BQ[(BigQuery — planned)]
-    BQ --> ST[Streamlit dashboard — planned]
+    PROC --> PQ[processed Parquet<br/>gs://bucket/processed/]
+    PQ --> BQ[(BigQuery — next phase)]
+    BQ --> ST[Streamlit dashboard — next phase]
 ```
 
 A `state/` directory (gitignored) holds `cursor.json` (last processed
@@ -44,7 +45,7 @@ append-only batch manifest (`raw_written` → `raw_uploaded` → `processed` /
 | Notebooks | JupyterLab (`ipykernel`) |
 | Testing | pytest |
 | Config | python-dotenv, PyYAML topic rules |
-| Cloud | google-cloud-storage, google-cloud-bigquery (code-ready, unverified — nothing provisioned) |
+| Cloud | google-cloud-storage (verified live), google-cloud-bigquery (installed, used next phase) |
 
 ## Project structure
 
@@ -70,7 +71,8 @@ bluesky-realtime-analytics/
 │   ├── fixtures/sample_events.jsonl
 │   └── test_*.py            # offline unit tests, mocked GCS
 ├── notebooks/
-│   └── NB01_environment_setup.ipynb
+│   ├── NB01_environment_setup.ipynb
+│   └── NB02_pipeline_walkthrough.ipynb
 ├── docs/project_architecture.md
 ├── .env.example
 ├── requirements.txt         # runtime, pinned
@@ -103,8 +105,26 @@ Environment variables (see `.env.example`): `JETSTREAM_HOST`,
 
 For `STORAGE_BACKEND=gcs`, authenticate with Application Default
 Credentials (`gcloud auth application-default login`) and set
-`GCS_BUCKET`. The GCS path is implemented and unit-tested with mocks; it
-has not been run against real cloud resources yet.
+`GCS_BUCKET`. See "Cloud resources" below for the provisioned setup.
+
+## Cloud resources (provisioned)
+
+| Resource | Value |
+|---|---|
+| GCP project | `srh-cloud-data-arc` |
+| Region | `europe-west3` (Frankfurt) |
+| Bucket | `gs://bluesky-analytics-srh` |
+| Bucket settings | uniform bucket-level access, public access prevention enforced, STANDARD class |
+| Lifecycle | objects under `raw/` auto-deleted after 30 days |
+| Service account | `bluesky-pipeline@srh-cloud-data-arc.iam.gserviceaccount.com` (`roles/storage.objectAdmin` on the bucket only) |
+| BigQuery dataset | `bluesky` (created; tables land in the analytics phase) |
+| Auth | Application Default Credentials — no key files in the repo |
+
+Object layout: `raw/year=YYYY/month=MM/day=DD/hour=HH/<batch_id>.jsonl.gz`
+and `processed/<table>/dt=YYYY-MM-DD/<batch_id>.parquet`.
+
+Verified live (2026-12-13): 2 batches / 18 287 events uploaded end-to-end —
+see `docs/PHASES_1_3.local.md` locally or the NB02 notebook for the run log.
 
 ## Usage
 
@@ -164,10 +184,12 @@ batch=20261211T231315Z-28556832315-28556840875 events=7216 rate=360.7/s \
   already durable); `retry-failed` reprocesses it from the raw file.
 - Deletes of likes/reposts carry no record, so unlikes can only be matched
   to previously seen creates downstream.
-- GCS and BigQuery code paths are mock-tested only — no cloud resources
-  provisioned or verified yet.
-- BigQuery load/MERGE, SQL views, dashboard, and Docker deployment are
-  planned milestones (see `PROJECT_PLAN.md`).
+- A resume cursor older than Jetstream's bounded replay window is rejected
+  with HTTP 400 on every reconnect; the worker retries politely but collects
+  nothing until the cursor is reset (fallback to a timestamp cursor is a
+  known TODO).
+- BigQuery load/MERGE, SQL views, dashboard, and Docker deployment are the
+  next phases — see `PROJECT_PLAN.md` and `docs/project_architecture.md`.
 
 ## Roadmap
 
