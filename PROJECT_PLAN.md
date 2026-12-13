@@ -94,6 +94,7 @@ checkpointing. Full details: `docs/WORKFLOW.md` §4.
 | 2026-12-13 | M3 GCS raw layer | ✅ | Bucket `gs://bluesky-analytics-srh` (europe-west3, UBLA, PAP enforced, 30-day raw lifecycle); SA `bluesky-pipeline@…` with `objectAdmin`. Live run: 2 raw + 4 parquet objects; read-back verified (18 287 events @ ~388–547 ev/s) |
 | 2026-12-13 | Docs | ✅ | README + `project_architecture.md` updated (implemented vs proposal), NB02 notebook added, local-only worklog `docs/PHASES_1_3.local.md` (gitignored). Repo pushed to GitHub (private). |
 | 2026-12-13 | Bug found | ⚠️ | Stale-cursor HTTP 400: cursor older than Jetstream replay window rejected on every reconnect; worker retries but collects nothing. Manual cursor reset applied; timestamp-cursor fallback is a TODO (M8). |
+| 2026-12-13 | Phase 2 close-out | ✅ | Mention facets extracted into `posts.mentions`; 47/47 tests pass. `docs/HANDOVER.md` added for Phases 4→6; README documents team split. |
 
 ## 6. Verification status
 
