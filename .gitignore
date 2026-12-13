@@ -26,3 +26,6 @@ state/
 
 # Notebook backups with outputs (commit stripped notebooks only; e.g. use nbstripout)
 notebooks/*.original.ipynb
+
+# Local-only working notes (never commit)
+*.local.md

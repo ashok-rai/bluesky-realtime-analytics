@@ -1,0 +1,2 @@
+| 2026-12-13 | M3 GCS raw layer | Completed | Bucket `gs://bluesky-analytics-srh` (europe-west3, UBLA, PAP enforced, 30-day raw lifecycle), SA `bluesky-pipeline@…` objectAdmin. Live run uploaded 2 raw + 4 parquet objects; read-back verified. |
+| 2026-12-13 | Docs | Completed | README + project_architecture.md updated (implemented vs proposal), NB02 notebook added, local-only worklog `docs/PHASES_1_3.local.md` (gitignored). Repo pushed to GitHub (private). Stale-cursor HTTP 400 bug found; manual reset applied, code fallback TODO. |
