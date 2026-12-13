@@ -16,6 +16,24 @@ phases (developed separately).
 2. **Engagement** — likes, reposts and replies.
 3. **Activity patterns** — posting peaks by hour and day.
 
+## Team & project phases
+
+| Member | Phases | Scope |
+|---|---|---|
+| **Ashok Rai** | 1–3 | Local ingestion, data processing, cloud infrastructure |
+| **Mrudul** | 4–6 | BigQuery analytics, Streamlit dashboard, deployment |
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 — Local ingestion | Jetstream client, batching, cursor resume, dedup | ✅ Done |
+| 2 — Data processing | posts / engagement / topics / mentions → Parquet | ✅ Done |
+| 3 — Cloud infrastructure | GCS bucket, IAM, BQ dataset, verified upload | ✅ Done |
+| 4 — Analytics | Engagement metrics, trending topics, aggregates | ⬜ Next |
+| 5 — Dashboard | Streamlit visualizations, periodic refresh | ⬜ Planned |
+| 6 — Deployment | Docker, GCP deployment, monitoring | ⬜ Planned |
+
+Phases 1–3 are handed over in [`docs/HANDOVER.md`](docs/HANDOVER.md).
+
 ## Architecture
 
 ```mermaid
@@ -64,7 +82,7 @@ bluesky-realtime-analytics/
 │       ├── jetstream_client.py
 │       └── batcher.py
 ├── data/
-│   ├── raw/                 # bluesky_events.jsonl + raw/year=.../*.jsonl.gz
+│   ├── raw/                 # raw/year=.../*.jsonl.gz (+ legacy NB01 bluesky_events.jsonl)
 │   └── processed/           # processed/<table>/dt=YYYY-MM-DD/*.parquet
 ├── state/                   # cursor.json, batches.jsonl (gitignored)
 ├── tests/
@@ -76,7 +94,7 @@ bluesky-realtime-analytics/
 ├── docs/
 │   ├── project_architecture.md
 │   ├── WORKFLOW.md            # operations runbook: setup, state/resume, demo, troubleshooting
-│   └── PHASES_1_3.local.md    # local-only worklog (gitignored)
+│   └── HANDOVER.md            # Phases 1-3 -> Phases 4-6 handover
 ├── .env.example
 ├── requirements.txt         # runtime, pinned
 ├── requirements-dev.txt     # + pytest, jupyterlab, ipykernel
@@ -148,14 +166,8 @@ one metrics line per batch. SIGINT/SIGTERM flushes the current batch.
 Restarts resume from `state/cursor.json` (inclusive cursor — duplicates
 are skipped).
 
-### One-shot collector
-
-```bash
-python main.py --duration 60 --max-events 100
-```
-
-Appends raw envelopes to `data/raw/bluesky_events.jsonl` and prints
-collection statistics.
+`main.py` remains as a one-shot collector for NB01 compatibility
+(`python main.py --duration 60 --max-events 100`).
 
 ### Tests
 
@@ -165,13 +177,9 @@ pytest -q
 
 45 tests, all offline (GCS client mocked). No live connection required.
 
-## Example metrics line
-
-```
-batch=20261211T231315Z-28556832315-28556840875 events=7216 rate=360.7/s \
-  collections={'like': 5463, 'repost': 908, 'post': 845} invalid=0 \
-  reconnects=0 dup=0 last_seq=28556840875
-```
+The worker logs one metrics line per batch (event count, rate,
+per-collection breakdown, duplicates, last seq) — see
+`docs/WORKFLOW.md` §3.1 for an example.
 
 ## Known limitations
 
