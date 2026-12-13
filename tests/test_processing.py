@@ -113,3 +113,30 @@ def test_process_raw_batch_and_reprocess(tmp_path, rules):
     posts_bytes = Path(p).read_bytes()
     stats2 = process_raw_batch(raw, "20261201T100000Z-101-107", tmp_path / "out", rules, INGESTED)
     assert Path(stats2["outputs"]["posts"]).read_bytes() == posts_bytes
+
+
+def test_extract_mentions():
+    from src.processing import extract_mentions
+    record = {
+        "text": "hi @alice",
+        "facets": [
+            {"features": [
+                {"$type": "app.bsky.richtext.facet#mention", "did": "did:plc:alice"},
+                {"$type": "app.bsky.richtext.facet#mention", "did": "did:plc:alice"},
+                {"$type": "app.bsky.richtext.facet#tag", "tag": "x"},
+                {"$type": "app.bsky.richtext.facet#mention"},
+            ]}
+        ],
+    }
+    assert extract_mentions(record) == ["did:plc:alice"]
+    assert extract_mentions({}) == []
+    assert extract_mentions({"facets": "not-a-list"}) == []
+
+
+def test_mentions_in_posts_output(rules):
+    posts, _ = transform_events(load_fixture(), rules, INGESTED)
+    assert "mentions" in posts.columns
+    # p1's seq-101 create carries a mention facet, but the seq-103 update
+    # (no facets) wins as the latest state per post URI
+    row = posts[posts.rkey == "p1"].iloc[0]
+    assert list(row["mentions"]) == []

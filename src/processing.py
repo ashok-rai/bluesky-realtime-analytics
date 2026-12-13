@@ -53,6 +53,7 @@ POSTS_SCHEMA = pa.schema(
         ("text", pa.string()),
         ("langs", pa.list_(pa.string())),
         ("hashtags", pa.list_(pa.string())),
+        ("mentions", pa.list_(pa.string())),
         ("topics", pa.list_(pa.string())),
         ("is_reply", pa.bool_()),
         ("reply_parent_uri", pa.string()),
@@ -105,6 +106,25 @@ def extract_hashtags(record: dict[str, Any]) -> list[str]:
     if isinstance(text, str):
         tags.update(m.group(1).lower() for m in HASHTAG_RE.finditer(text))
     return sorted(tags)
+
+
+def extract_mentions(record: dict[str, Any]) -> list[str]:
+    """DIDs of mentioned accounts from ``app.bsky.richtext.facet#mention``
+    facets, sorted unique.
+
+    Mentions live only in facets — there is no canonical @handle form in the
+    record, so we keep the resolved DID rather than parsing display text.
+    """
+    mentions: set[str] = set()
+    for facet in record.get("facets") or []:
+        if not isinstance(facet, dict):
+            continue
+        for feature in facet.get("features") or []:
+            if isinstance(feature, dict) and feature.get("$type") == "app.bsky.richtext.facet#mention":
+                did = feature.get("did")
+                if isinstance(did, str):
+                    mentions.add(did)
+    return sorted(mentions)
 
 
 @lru_cache(maxsize=16)
@@ -198,7 +218,7 @@ def transform_events(
                 "post_uri": uri, "did": payload["did"], "rkey": payload["rkey"],
                 "cid": payload.get("cid"), "seq": seq, "operation": operation,
                 "created_at": None, "event_time": event_time, "ingested_at": ingested,
-                "text": None, "langs": [], "hashtags": [], "topics": [],
+                "text": None, "langs": [], "hashtags": [], "mentions": [], "topics": [],
                 "is_reply": False, "reply_parent_uri": None, "reply_root_uri": None,
                 "is_deleted": False, "deleted_at": None,
             }
@@ -215,6 +235,7 @@ def transform_events(
                 langs = record.get("langs")
                 row["langs"] = [str(l) for l in langs] if isinstance(langs, list) else []
                 row["hashtags"] = extract_hashtags(record)
+                row["mentions"] = extract_mentions(record)
                 row["topics"] = classify_topics(text, row["hashtags"], rules)
                 reply = record.get("reply")
                 if isinstance(reply, dict):
