@@ -73,7 +73,10 @@ bluesky-realtime-analytics/
 ├── notebooks/
 │   ├── NB01_environment_setup.ipynb
 │   └── NB02_pipeline_walkthrough.ipynb
-├── docs/project_architecture.md
+├── docs/
+│   ├── project_architecture.md
+│   ├── WORKFLOW.md            # operations runbook: setup, state/resume, demo, troubleshooting
+│   └── PHASES_1_3.local.md    # local-only worklog (gitignored)
 ├── .env.example
 ├── requirements.txt         # runtime, pinned
 ├── requirements-dev.txt     # + pytest, jupyterlab, ipykernel
@@ -189,7 +192,8 @@ batch=20261211T231315Z-28556832315-28556840875 events=7216 rate=360.7/s \
   nothing until the cursor is reset (fallback to a timestamp cursor is a
   known TODO).
 - BigQuery load/MERGE, SQL views, dashboard, and Docker deployment are the
-  next phases — see `PROJECT_PLAN.md` and `docs/project_architecture.md`.
+  next phases — see `PROJECT_PLAN.md`, `docs/WORKFLOW.md` and
+  `docs/project_architecture.md`.
 
 ## Roadmap
 
@@ -200,4 +204,5 @@ batch=20261211T231315Z-28556832315-28556840875 events=7216 rate=360.7/s \
 | M6 | Streamlit dashboard | Planned |
 | M7–M9 | Pipeline hardening, Docker/deploy, CI | Planned |
 
-See `PROJECT_PLAN.md` for the full milestone plan.
+See `PROJECT_PLAN.md` for the milestone plan and `docs/WORKFLOW.md` for the
+operations runbook (setup, state/resume, demo script, troubleshooting).
