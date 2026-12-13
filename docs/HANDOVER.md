@@ -38,7 +38,9 @@ reply_parent_uri, reply_root_uri, is_deleted, deleted_at`
   `created_at` is the record's own timestamp; `ingested_at` is operational.
 - `topics` and `hashtags` are `ARRAY<STRING>` — UNNEST for aggregations.
 - `mentions` = DIDs of mentioned accounts (`app.bsky.richtext.facet#mention`
-  facets).
+  facets). Added 2026-12-13 — the two `dt=2026-12-13` Parquet objects
+  already in the GCS bucket were written before this column existed;
+  reprocess-and-reupload is pending (see §5 note).
 - Deletes: `is_deleted=true`, `deleted_at` set, text/lists empty.
 
 ### `engagement_events` (Parquet, one row per engagement record event)
@@ -106,6 +108,11 @@ actor_did, subject_post_uri, seq, event_time, ingested_at`
   granting.
 - **Raw lifecycle:** objects under `raw/` auto-delete after 30 days —
   reprocess anything important before then.
+- **Schema note (mentions):** local Parquet was reprocessed 2026-12-13 and
+  includes `mentions`; the GCS copies of the two `dt=2026-12-13` batches do
+  not (immutable writes — no overwrite). Before loading to BigQuery, delete
+  those four objects and re-upload the reprocessed versions, or load with
+  schema autodetect handling the drift.
 
 ## 6. Suggested split of remaining work
 
