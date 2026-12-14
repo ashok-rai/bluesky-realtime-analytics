@@ -26,6 +26,7 @@ from typing import Any, Iterable
 from urllib.parse import urlencode
 
 import websockets
+import websockets.exceptions
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ class IngestionMetrics:
     received: int = 0
     invalid_json: int = 0
     reconnects: int = 0
+    cursor_resets: int = 0
     duplicates_skipped: int = 0
     last_seq: int | None = None
 
@@ -173,6 +175,18 @@ async def stream_events(
         except Exception as exc:  # connection closed, refused, DNS, etc.
             if stop_event is not None and stop_event.is_set():
                 return
+            if (isinstance(exc, websockets.exceptions.InvalidStatus)
+                    and exc.response.status_code == 400 and cursor is not None):
+                # Cursor is older than Jetstream's bounded replay window: retrying it
+                # can never succeed, so resume from the live tip and report the gap.
+                logger.warning(
+                    "Jetstream rejected resume cursor %s (HTTP 400, likely outside the replay "
+                    "window); resuming from live tip - events after this cursor until now are "
+                    "NOT collected", cursor)
+                metrics.cursor_resets += 1
+                metrics.last_seq = None
+                start_cursor = None
+                continue
             metrics.reconnects += 1
             if got_frame:
                 attempt = 0  # connection was healthy until it dropped

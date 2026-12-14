@@ -34,6 +34,8 @@ class Settings:
     gcs_bucket: str | None = None
     gcp_project: str | None = None
     bq_dataset: str = "bluesky"
+    bq_location: str = "europe-west3"
+    bq_max_bytes_billed: int = 2_000_000_000
     topics_file: Path = PROJECT_ROOT / "config" / "topics.yaml"
     log_level: str = "INFO"
 
@@ -83,6 +85,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if backend == "gcs" and not gcs_bucket:
         raise ValueError("STORAGE_BACKEND=gcs requires GCS_BUCKET")
 
+    try:
+        bq_max_bytes_billed = int(get("BQ_MAX_BYTES_BILLED") or 2_000_000_000)
+    except ValueError as exc:
+        raise ValueError(f"BQ_MAX_BYTES_BILLED must be an integer: {exc}") from exc
+    if bq_max_bytes_billed <= 0:
+        raise ValueError("BQ_MAX_BYTES_BILLED must be positive")
+
     return Settings(
         jetstream_host=get("JETSTREAM_HOST") or DEFAULT_HOST,
         collections=collections,
@@ -94,6 +103,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         gcs_bucket=gcs_bucket,
         gcp_project=get("GCP_PROJECT") or None,
         bq_dataset=get("BQ_DATASET") or "bluesky",
+        bq_location=get("BQ_LOCATION") or "europe-west3",
+        bq_max_bytes_billed=bq_max_bytes_billed,
         topics_file=_path(get("TOPICS_FILE"), PROJECT_ROOT / "config" / "topics.yaml"),
         log_level=(get("LOG_LEVEL") or "INFO").upper(),
     )

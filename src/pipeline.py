@@ -89,7 +89,8 @@ async def _handle_batch(
         if settings.storage_backend == "gcs":
             for table, out in stats["outputs"].items():
                 obj = str(Path(out).relative_to(settings.data_dir))
-                upload_to_gcs(Path(out), settings.gcs_bucket, obj)
+                # Processed parquet is derived data: overwriting is allowed.
+                upload_to_gcs(Path(out), settings.gcs_bucket, obj, overwrite=True)
         append_manifest(
             settings.state_dir,
             {"batch_id": info.batch_id, "status": "processed",
@@ -108,10 +109,10 @@ async def _handle_batch(
     finally:
         elapsed = max((info.end - info.start).total_seconds(), 1e-9)
         logger.info(
-            "batch=%s events=%d rate=%.1f/s collections=%s invalid=%d reconnects=%d dup=%d last_seq=%s",
+            "batch=%s events=%d rate=%.1f/s collections=%s invalid=%d reconnects=%d cursor_resets=%d dup=%d last_seq=%s",
             info.batch_id, info.count, info.count / elapsed,
             dict(_collection_counts(events)), metrics.invalid_json,
-            metrics.reconnects, metrics.duplicates_skipped, info.last_seq,
+            metrics.reconnects, metrics.cursor_resets, metrics.duplicates_skipped, info.last_seq,
         )
 
 
@@ -165,6 +166,10 @@ def _cmd_process(raw_file: Path, settings: Settings) -> None:
     logger.info("Reprocessed %s: %s", raw_file, {k: v for k, v in stats.items() if k != "outputs"})
     for table, path in stats["outputs"].items():
         print(f"{table}: {path}")
+        if settings.storage_backend == "gcs":
+            # Repair GCS too: processed objects are derived and overwritable.
+            obj = str(Path(path).relative_to(settings.data_dir))
+            upload_to_gcs(Path(path), settings.gcs_bucket, obj, overwrite=True)
 
 
 def _cmd_retry_failed(settings: Settings) -> int:
@@ -193,7 +198,7 @@ def _cmd_retry_failed(settings: Settings) -> int:
             if settings.storage_backend == "gcs":
                 for out in stats["outputs"].values():
                     obj = str(Path(out).relative_to(settings.data_dir))
-                    upload_to_gcs(Path(out), settings.gcs_bucket, obj)
+                    upload_to_gcs(Path(out), settings.gcs_bucket, obj, overwrite=True)
             append_manifest(settings.state_dir,
                             {"batch_id": batch_id, "status": "processed",
                              "posts": stats["posts"], "likes": stats["likes"],

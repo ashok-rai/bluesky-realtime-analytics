@@ -1,8 +1,9 @@
 """Raw and processed object storage: local filesystem and GCS.
 
-Raw objects are immutable: local writes never overwrite identical
+Raw objects are immutable: local writes never overwrite (identical
 content is a no-op, differing content raises), and GCS uploads use
-``if_generation_match=0`` so an existing object fails fast.
+``if_generation_match=0`` so an existing object fails fast. Processed
+objects are derived data and may be overwritten (``overwrite=True``).
 """
 
 from __future__ import annotations
@@ -90,14 +91,19 @@ def upload_to_gcs(
     bucket_name: str,
     object_name: str,
     client: Any = None,
+    *,
+    overwrite: bool = False,
 ) -> bool:
     """Upload ``local_path`` to ``gs://bucket_name/object_name``.
 
-    Uses ``if_generation_match=0`` so the upload never overwrites an
-    existing object. Returns True on upload, False when the object already
-    exists (``PreconditionFailed``). Other errors propagate. The google
-    storage library is imported lazily so the local backend needs no GCP
-    dependencies loaded.
+    By default uses ``if_generation_match=0`` so the upload never
+    overwrites an existing object (raw data is immutable). With
+    ``overwrite=True`` no generation precondition is sent — safe because
+    re-uploading identical derived (processed) content is idempotent, so
+    the library's default retry cannot corrupt it. Returns True on
+    upload, False when the object already exists (``PreconditionFailed``).
+    Other errors propagate. The google storage library is imported lazily
+    so the local backend needs no GCP dependencies loaded.
     """
     from google.api_core import exceptions as gcp_exceptions
     from google.cloud import storage as gcs_storage
@@ -105,6 +111,13 @@ def upload_to_gcs(
     if client is None:
         client = gcs_storage.Client()
     blob = client.bucket(bucket_name).blob(object_name)
+    if overwrite:
+        blob.upload_from_filename(
+            str(local_path),
+            retry=gcs_storage.retry.DEFAULT_RETRY,
+        )
+        logger.info("Uploaded (overwrite) %s to gs://%s/%s", local_path, bucket_name, object_name)
+        return True
     try:
         blob.upload_from_filename(
             str(local_path),
