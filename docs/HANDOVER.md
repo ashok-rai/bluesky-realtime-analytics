@@ -22,7 +22,17 @@ it is the operations runbook.
   `raw_written → raw_uploaded → processed | failed`).
 - **Verified live on GCS (2026-12-13)** — 18 287 events in 2 batches;
   raw + Parquet objects confirmed in the bucket; read-back verified.
-- **Tests** — 47 offline unit tests pass (`pytest -q`), GCS mocked.
+- **Warehouse layer** — `src/warehouse.py` + `sql/` (delivered by Ashok,
+  verified live 2026-12-14). BigQuery dataset `bluesky` (europe-west3)
+  contains tables `posts` and `engagement_events` (both partitioned
+  `DATE(event_time)`, clustered) plus base views `v_posts_current` and
+  `v_engagement_net`. `python -m src.warehouse setup|load|status` — the
+  loader is stateless, idempotent (re-loading the same files yields
+  `affected_rows=0`), and every query is capped by
+  `BQ_MAX_BYTES_BILLED`. Live counts after the latest load: `posts`
+  3 546 rows, `engagement_events` 24 457 rows.
+- **Tests** — 64 offline unit tests pass (`pytest -q`), GCS + BigQuery
+  mocked.
 - **Repo** — `github.com/ashok-rai/bluesky-realtime-analytics` (private),
   `main` pushed.
 
@@ -38,9 +48,9 @@ reply_parent_uri, reply_root_uri, is_deleted, deleted_at`
   `created_at` is the record's own timestamp; `ingested_at` is operational.
 - `topics` and `hashtags` are `ARRAY<STRING>` — UNNEST for aggregations.
 - `mentions` = DIDs of mentioned accounts (`app.bsky.richtext.facet#mention`
-  facets). Added 2026-12-13 — the two `dt=2026-12-13` Parquet objects
-  already in the GCS bucket were written before this column existed;
-  reprocess-and-reupload is pending (see §5 note).
+  facets). The two `dt=2026-12-13` Parquet objects that predated this
+  column were reprocessed and re-uploaded on 2026-12-14 — schema drift
+  resolved.
 - Deletes: `is_deleted=true`, `deleted_at` set, text/lists empty.
 
 ### `engagement_events` (Parquet, one row per engagement record event)
@@ -57,24 +67,24 @@ actor_did, subject_post_uri, seq, event_time, ingested_at`
 
 ## 3. What Phase 4 must build
 
-1. **BigQuery load** — new `src/warehouse.py`. Dataset `bluesky` already
-   exists. Load the Parquet files from their GCS URIs into tables
-   `posts` and `engagement_events`.
-   - **Do not append blindly.** Batches can be reprocessed; load into a
-     staging table per batch, then `MERGE` on `post_uri` (posts) /
-     `event_key` (engagement). Otherwise counts inflate.
-   - Partition by `DATE(event_time)`; cluster on `post_uri` /
-     `engagement_type` if useful.
-2. **SQL views** — create `sql/` (doesn't exist yet). Required queries
-   (PROJECT_PLAN.md, M5):
-   - posts per topic per hour
-   - most discussed topics
-   - topic growth between consecutive windows (`LAG`)
-   - posting activity by hour-of-day / day-of-week
-   - likes/reposts/replies counts over time
-   - engagement by topic, joined on `subject_post_uri = post_uri`
-     **with coverage % reported** (see caveats)
-3. Keep queries partition-aware (`WHERE event_time >= …`) to control cost.
+The warehouse base layer is already done (Ashok): `src/warehouse.py`
+stages processed Parquet from GCS into `_stg_<table>` and MERGEs
+idempotently into `posts` / `engagement_events`; `sql/` holds the DDL,
+both MERGE statements, and base views `v_posts_current` /
+`v_engagement_net` — build the analytical views **on top of these**.
+
+Phase 4 = **analytical views/queries** (PROJECT_PLAN.md M6):
+- posts per topic per hour
+- most discussed topics
+- topic growth between consecutive windows (`LAG`)
+- posting activity by hour-of-day / day-of-week
+- likes/reposts/replies counts over time
+- engagement by topic, joined on `subject_post_uri = post_uri`
+  **with coverage % reported** (see caveats)
+
+Keep queries partition-aware (`WHERE event_time >= …`) to control cost;
+every job is already capped by `BQ_MAX_BYTES_BILLED` (default 2 GB).
+Runbook: `docs/WORKFLOW.md` §3.4 (BigQuery quickstart + access grants).
 
 ## 4. Data caveats — respect these in every chart and claim
 
@@ -93,32 +103,32 @@ actor_did, subject_post_uri, seq, event_time, ingested_at`
 
 ## 5. Ops you will need
 
-- **Runbook:** `docs/WORKFLOW.md` — setup, demo procedure, troubleshooting.
+- **Runbook:** `docs/WORKFLOW.md` — setup, BigQuery quickstart (§3.4),
+  demo procedure, troubleshooting.
 - **Reprocess a batch:** `python -m src.pipeline process --raw-file <path>`
+  (re-uploads processed outputs too when `STORAGE_BACKEND=gcs` —
+  processed objects are derived data and overwritable; raw stays
+  immutable).
 - **Reprocess failures:** `python -m src.pipeline retry-failed`
-- **Known bug (Ashok's TODO):** a cursor older than Jetstream's bounded
-  replay window causes HTTP 400 on every reconnect — the worker retries
-  politely but collects nothing. If a run shows 0 events with reconnects
-  climbing, delete `state/cursor.json` and restart. Timestamp-cursor
-  fallback is planned (M8).
-- **Credentials:** `gcloud auth application-default login`. Service
-  account `bluesky-pipeline@…` currently has `roles/storage.objectAdmin`
-  on the bucket **only** — BigQuery work needs `roles/bigquery.dataEditor`
-  (dataset) and `roles/bigquery.jobUser` (project). Ask Ashok before
-  granting.
+- **Stale cursor:** a cursor older than Jetstream's bounded replay window
+  gets HTTP 400 — the worker logs a WARNING, drops the cursor and resumes
+  at the live tip (`cursor_resets` counted). Events in the gap are not
+  collected; note it if the gap matters for analysis.
+- **Credentials:** `gcloud auth application-default login`. Access grants
+  for Mrudul and the pipeline service account (BigQuery roles) are in
+  `docs/WORKFLOW.md` §3.4 — Ashok runs them.
 - **Raw lifecycle:** objects under `raw/` auto-delete after 30 days —
   reprocess anything important before then.
-- **Schema note (mentions):** local Parquet was reprocessed 2026-12-13 and
-  includes `mentions`; the GCS copies of the two `dt=2026-12-13` batches do
-  not (immutable writes — no overwrite). Before loading to BigQuery, delete
-  those four objects and re-upload the reprocessed versions, or load with
-  schema autodetect handling the drift.
+- **Cost:** continuous ingestion (~300–550 events/s ≈ tens of millions of
+  events/day) would exceed BigQuery's 10 GB free storage tier within
+  days — collect in bounded windows (a few hours). Queries are
+  byte-capped and the engagement MERGE is partition-pruned.
 
 ## 6. Suggested split of remaining work
 
 | Phase | Scope | Owner |
 |---|---|---|
-| 4 — Analytics | `src/warehouse.py`, `sql/*.sql`, SQL views | Mrudul (Ashok can pair-review) |
+| 4 — Analytics | Analytical SQL views/queries on `v_posts_current` / `v_engagement_net` (warehouse load layer already delivered by Ashok) | Mrudul |
 | 5 — Dashboard | `dashboard/app.py` Streamlit reading BQ views | Mrudul |
 | 6 — Deployment | Dockerfile, GCP deploy, monitoring | Mrudul |
 

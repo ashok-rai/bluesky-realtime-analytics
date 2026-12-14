@@ -8,7 +8,8 @@ and exam talking points.
 - **Question answered:** *How do trending topics and user engagement on
   Bluesky evolve over time?*
 - **Stack:** Python 3.13 · `websockets`/`asyncio` · Jetstream v2 ·
-  gzip JSONL + Parquet · GCS · BigQuery (next phase) · Streamlit (next)
+  gzip JSONL + Parquet · GCS · BigQuery (staging + MERGE, verified) ·
+  Streamlit (next)
 - **Repo:** https://github.com/ashok-rai/bluesky-realtime-analytics (private)
 - **Milestone tracker:** see `PROJECT_PLAN.md`
 
@@ -24,8 +25,11 @@ flowchart LR
     BAT --> RAW[src/storage.py<br/>immutable .jsonl.gz<br/>local + gs://bucket/raw/]
     RAW --> PROC[src/processing.py<br/>transform → Parquet]
     PROC --> PQ[processed/&lt;table&gt;/dt=YYYY-MM-DD/<br/>posts + engagement_events]
-    PQ --> BQ[(BigQuery — M5)]
-    BQ --> ST[Streamlit — M7]
+    PQ --> STG[staging _stg_&lt;table&gt;<br/>WRITE_TRUNCATE]
+    STG --> BQ[(BigQuery MERGE<br/>src/warehouse.py)]
+    BQ --> V[v_posts_current<br/>v_engagement_net]
+    V --> AN[analytical views — Phase 4]
+    AN --> ST[Streamlit — Phase 5]
     ST -.->|state| S[(state/<br/>cursor.json + batches.jsonl)]
 ```
 
@@ -58,7 +62,7 @@ python -m ipykernel install --user --name bluesky-analytics \
 cp .env.example .env                # optional — defaults work as-is
 ```
 
-Verify: `pytest -q` → **45 tests, all offline** (GCS mocked).
+Verify: `pytest -q` → **64 tests, all offline** (GCS + BigQuery mocked).
 
 ### Cloud setup (GCS backend, already provisioned)
 
@@ -68,8 +72,8 @@ Verify: `pytest -q` → **45 tests, all offline** (GCS mocked).
 | Region | `europe-west3` (Frankfurt) |
 | Bucket | `gs://bluesky-analytics-srh` — UBLA, public-access-prevention, STANDARD |
 | Lifecycle | `raw/` objects auto-delete after 30 days |
-| Service account | `bluesky-pipeline@srh-cloud-data-arc.iam.gserviceaccount.com` (`storage.objectAdmin` on the bucket only) |
-| BigQuery dataset | `bluesky` (created; tables land in M5) |
+| Service account | `bluesky-pipeline@srh-cloud-data-arc.iam.gserviceaccount.com` (`storage.objectAdmin` on the bucket only; Phase 6 also needs `bigquery.jobUser` + `bigquery.dataEditor` — see §3.4) |
+| BigQuery dataset | `bluesky` (europe-west3) — created 2026-12-14 by `python -m src.warehouse setup`: tables `posts` (partitioned `DATE(event_time)`, clustered `post_uri`) and `engagement_events` (partitioned `DATE(event_time)`, clustered `engagement_type, subject_post_uri`); views `v_posts_current`, `v_engagement_net` |
 | Auth | Application Default Credentials — **no key files in the repo** |
 
 ```bash
@@ -117,7 +121,7 @@ What `run` does per batch:
 ```
 batch=20261211T231315Z-28556832315-28556840875 events=7216 rate=360.7/s \
   collections={'like': 5463, 'repost': 908, 'post': 845} invalid=0 \
-  reconnects=0 dup=0 last_seq=28556840875
+  reconnects=0 cursor_resets=0 dup=0 last_seq=28556840875
 ```
 
 SIGINT/SIGTERM flushes the in-flight batch cleanly before exit.
@@ -136,6 +140,144 @@ Useful for demos and smoke tests.
 ```bash
 pytest -q
 ```
+
+### 3.4 BigQuery quickstart (Phase 4 handoff)
+
+The dataset `bluesky` was created 2026-12-14 by
+`python -m src.warehouse setup` in `europe-west3` with tables `posts` and
+`engagement_events` (both `PARTITION BY DATE(event_time)`; clustered by
+`post_uri` / `engagement_type, subject_post_uri`) and base views
+`v_posts_current` (excludes deleted posts) and `v_engagement_net` (creates
+with no later delete; replies whose post was deleted are excluded).
+
+#### Access grants (Ashok runs these)
+
+```bash
+# Mrudul (replace EMAIL)
+gcloud projects add-iam-policy-binding srh-cloud-data-arc \
+  --member="user:EMAIL" --role="roles/bigquery.jobUser"
+# NOTE: `bq add-iam-policy-binding` supports only table/view resources, so
+# dataset-level access is granted at project level instead:
+gcloud projects add-iam-policy-binding srh-cloud-data-arc \
+  --member="user:EMAIL" --role="roles/bigquery.dataEditor"
+gcloud storage buckets add-iam-policy-binding gs://bluesky-analytics-srh \
+  --member="user:EMAIL" --role="roles/storage.objectViewer"
+
+# Pipeline service account (for Phase 6 deploy)
+SA=bluesky-pipeline@srh-cloud-data-arc.iam.gserviceaccount.com
+gcloud projects add-iam-policy-binding srh-cloud-data-arc \
+  --member="serviceAccount:$SA" --role="roles/bigquery.jobUser"
+gcloud projects add-iam-policy-binding srh-cloud-data-arc \
+  --member="serviceAccount:$SA" --role="roles/bigquery.dataEditor"
+```
+
+#### Quickstart
+
+```bash
+gcloud auth application-default login
+# .env: STORAGE_BACKEND=gcs GCS_BUCKET=bluesky-analytics-srh
+#       GCP_PROJECT=srh-cloud-data-arc
+#       (optional: BQ_LOCATION=europe-west3, BQ_MAX_BYTES_BILLED=2000000000)
+python -m src.warehouse setup       # idempotent: dataset + tables + views
+python -m src.warehouse load --days 2   # or --date YYYY-MM-DD ... | --all
+python -m src.warehouse status      # row counts, event_time range, last ingested
+```
+
+The loader is **stateless** — it lists `processed/<table>/dt=...` objects in
+GCS, loads them into staging `_stg_<table>` (`WRITE_TRUNCATE`, Parquet list
+inference), applies an idempotent `MERGE` (posts: latest `seq` wins; a later
+delete only flags `is_deleted`/`deleted_at` and never nulls content;
+engagement: insert-if-new on `event_key` with a partition-pruned join window
+min−1d..max+1d), then drops staging. Every query is capped by
+`BQ_MAX_BYTES_BILLED` (default 2 GB). Same commands run from Mrudul's laptop,
+Docker, or a Cloud Run job — no local `state/` needed. **Limitation:** the
+staging table name is fixed, so never run two loads concurrently.
+
+Example queries against the base views:
+
+```sql
+-- Top topics today
+SELECT topic, COUNT(*) AS posts
+FROM `srh-cloud-data-arc.bluesky.v_posts_current`, UNNEST(topics) AS topic
+WHERE event_time >= TIMESTAMP('2026-12-14')
+GROUP BY topic ORDER BY posts DESC LIMIT 10;
+
+-- Engagement mix per hour
+SELECT TIMESTAMP_TRUNC(event_time, HOUR) AS hour, engagement_type, COUNT(*) AS n
+FROM `srh-cloud-data-arc.bluesky.v_engagement_net`
+WHERE event_time >= TIMESTAMP('2026-12-14')
+GROUP BY hour, engagement_type ORDER BY hour;
+```
+
+---
+
+## 4. BigQuery quickstart (Phase 4 handoff)
+
+The warehouse layer is **stateless**: it reads processed Parquet from GCS,
+so anyone with credentials can run it — laptop, cron, Docker, Cloud Run job.
+
+```bash
+gcloud auth application-default login
+# .env: STORAGE_BACKEND=gcs GCS_BUCKET=bluesky-analytics-srh GCP_PROJECT=srh-cloud-data-arc
+
+python -m src.warehouse setup    # dataset + tables + views (idempotent, safe to re-run)
+python -m src.warehouse load --days 2    # or --all / --date YYYY-MM-DD [--table posts|engagement_events|all]
+python -m src.warehouse status   # row counts, event_time range, last_ingested_at
+```
+
+What `load` does per table: stages the partition files into `_stg_<table>`
+(WRITE_TRUNCATE, Parquet list inference), then MERGEs — posts: latest `seq`
+wins, a later delete only flags `is_deleted`/`deleted_at` (never nulls
+content); engagement: insert-if-new on `event_key` with a partition-pruned
+join window (min−1d..max+1d) — then drops staging. Re-running the same load
+inserts 0 rows (verified live). Every query is capped by
+`BQ_MAX_BYTES_BILLED` (default 2 GB); default location `europe-west3`.
+**Do not run two loads concurrently** — the staging table name is fixed.
+
+Views available now:
+- `v_posts_current` — posts excluding deleted ones.
+- `v_engagement_net` — like/repost/reply creates with no later delete
+  (replies whose post was deleted are excluded).
+
+Example queries:
+
+```sql
+-- posts per topic (needs UNNEST of the multi-label ARRAY)
+SELECT topic, COUNT(*) AS posts
+FROM `srh-cloud-data-arc.bluesky.v_posts_current`, UNNEST(topics) AS topic
+WHERE event_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 DAY)
+GROUP BY 1 ORDER BY posts DESC;
+
+-- observed engagement by type
+SELECT engagement_type, COUNT(*) AS n
+FROM `srh-cloud-data-arc.bluesky.v_engagement_net`
+GROUP BY 1 ORDER BY n DESC;
+```
+
+### Granting Mrudul access (Ashok runs these)
+
+```bash
+EMAIL=<mruduls-google-email>
+gcloud projects add-iam-policy-binding srh-cloud-data-arc --member="user:$EMAIL" --role="roles/bigquery.jobUser"
+bq add-iam-policy-binding --member="user:$EMAIL" --role="roles/bigquery.dataEditor" -d srh-cloud-data-arc:bluesky
+gcloud storage buckets add-iam-policy-binding gs://bluesky-analytics-srh --member="user:$EMAIL" --role="roles/storage.objectViewer"
+
+# Pipeline service account (for the Phase 6 deploy)
+SA=bluesky-pipeline@srh-cloud-data-arc.iam.gserviceaccount.com
+gcloud projects add-iam-policy-binding srh-cloud-data-arc --member="serviceAccount:$SA" --role="roles/bigquery.jobUser"
+bq add-iam-policy-binding --member="serviceAccount:$SA" --role="roles/bigquery.dataEditor" -d srh-cloud-data-arc:bluesky
+```
+
+### Verified numbers (2026-12-14, live)
+
+| Check | Result |
+|---|---|
+| `load --all` first run | posts 2 008 / engagement 17 201 rows |
+| `load --all` second run | **0 rows affected** — idempotent |
+| Key uniqueness | rows == COUNT(DISTINCT post_uri / event_key) |
+| Views | `v_posts_current` 1 898 · `v_engagement_net` 16 888 |
+| Incremental (`--days 2` after new batches) | posts 3 546 / engagement 24 457 |
+| Deletes/replies/mentions in posts | 110 deleted · 927 replies · 43 with mentions |
 
 ---
 
@@ -204,7 +346,7 @@ flush every ~20 s so `cursor.json`/`batches.jsonl` update live.
 | Processing failure | Manifest `failed` + `retry-failed` from raw file | `pipeline.py` |
 | Partial file write | Temp file + hard-link / `os.replace`; `if_generation_match=0` on GCS | `storage.py` |
 | Malformed frames/lines | Counted (`invalid_json`), skipped — never crash | both |
-| Stale cursor (older than Jetstream replay window) | Server returns HTTP 400; worker retries politely but collects nothing → **manual reset applied; timestamp-cursor fallback is M8 TODO** | known limitation |
+| Stale cursor (older than Jetstream replay window) | Server returns HTTP 400; worker logs a WARNING, drops the cursor and reconnects at the live tip (`cursor_resets` counted) — events in the gap are **not** collected | `jetstream_client.py` |
 | Like/repost deletes | Carry no subject URI — matched downstream only | documented caveat |
 
 ---
@@ -213,7 +355,7 @@ flush every ~20 s so `cursor.json`/`batches.jsonl` update live.
 
 **Goal:** show a real end-to-end run and prove reliability claims.
 
-1. **Setup shot** — `cat .env`, `pytest -q` (45 passing), `ls state/`.
+1. **Setup shot** — `cat .env`, `pytest -q` (64 passing), `ls state/`.
 2. **Start worker** (small batches for visible output):
    ```bash
    BATCH_SECONDS=20 BATCH_MAX_EVENTS=5000 STORAGE_BACKEND=gcs \
@@ -247,7 +389,7 @@ flush every ~20 s so `cursor.json`/`batches.jsonl` update live.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `HTTP 400` on connect, `reconnects` climbing, 0 events | `cursor.json` seq older than Jetstream replay window | Delete/reset `state/cursor.json` (or set a timestamp cursor — M8 TODO) |
+| WARNING "Jetstream rejected resume cursor" | `cursor.json` seq older than the replay window; worker auto-resumed at live tip → **gap in data** | None needed — note the gap if it matters for analysis |
 | `STORAGE_BACKEND=gcs requires GCS_BUCKET` | `.env` incomplete | Set `GCS_BUCKET` + `gcloud auth application-default login` |
 | `PermissionDenied` on upload | SA lacks bucket role | SA needs `roles/storage.objectAdmin` on the bucket |
 | `PreconditionFailed` / `FileExistsError` | Object already exists | **Expected** — immutable writes; identical content is a no-op |
@@ -268,12 +410,15 @@ bluesky-realtime-analytics/
 │   ├── storage.py              # local/GCS, immutable writes
 │   ├── processing.py           # envelopes → posts/engagement Parquet
 │   ├── pipeline.py             # worker: run | process | retry-failed
+│   ├── warehouse.py            # BigQuery: setup | load | status
 │   └── ingestion/
-│       ├── jetstream_client.py # stream_events, backoff, dedup
+│       ├── jetstream_client.py # stream_events, backoff, dedup, cursor fallback
 │       └── batcher.py          # time/size micro-batches
+├── sql/                        # schemas.sql, merge_posts.sql,
+│                               # merge_engagement.sql, views.sql
 ├── data/raw/  data/processed/  # local outputs (processed/ has .gitkeep)
 ├── state/                      # cursor.json, batches.jsonl (gitignored)
-├── tests/                      # 45 offline tests + fixtures
+├── tests/                      # 64 offline tests + fixtures
 ├── notebooks/                  # NB01 setup, NB02 walkthrough
 ├── docs/                       # project_architecture.md, PHASES_1_3.local.md
 ├── main.py                     # one-shot collector
@@ -290,9 +435,18 @@ bluesky-realtime-analytics/
 |---|---|---|---|
 | 2026-12-11 local, 4×20 s | 23 365 | ~390 ev/s | 2 606 posts, 22 010 engagement events |
 | 2026-12-13 GCS, 2×20 s | 18 287 | ~388–547 ev/s | raw + Parquet confirmed in `gs://bluesky-analytics-srh` |
+| 2026-12-14 BigQuery load 1 | 2 013 staged | — | `posts` 2 008 rows (2 008 affected), `engagement_events` 17 201 |
+| 2026-12-14 load 2 (same files) | — | — | affected_rows 0 both tables — **idempotency proven** |
+| 2026-12-14 post-run `load --days 2` | — | — | `posts` 3 546 (+1 538), `engagement_events` 24 457 (+7 256) |
 
-Milestone status and next steps: see `PROJECT_PLAN.md` (M1–M4 done,
-M5 BigQuery load next).
+Sanity checks on BigQuery (2026-12-14): `posts` rows == distinct
+`post_uri` (2 008), 110 deleted, 927 replies, 43 with mentions;
+`engagement_events` rows == distinct `event_key` (17 201): like create
+13 982 / like delete 169 / repost create 2 050 / repost delete 69 /
+reply create 931; `v_posts_current` 1 898, `v_engagement_net` 16 888.
+
+Milestone status and next steps: see `PROJECT_PLAN.md` (M1–M5 done,
+analytical views = Phase 4).
 
 ---
 
@@ -303,8 +457,13 @@ M5 BigQuery load next).
 - **Engagement join ~1%** — most like/repost subjects predate the
   observation window; engagement-by-topic covers matched subjects only.
 - **~87% of posts → `other`** — simple keyword/hashtag topic rules.
-- **Stale cursor → HTTP 400** — replay window exceeded; manual reset done,
-  timestamp-cursor fallback planned (M8).
+- **Stale cursor → HTTP 400** — auto-falls back to the live tip
+  (`cursor_resets` counted, WARNING logged); events in the gap are lost.
 - **Like/repost deletes** carry no subject URI — unlikes matchable only
   downstream.
-- **BigQuery load/MERGE, views, dashboard, Docker, CI** — M5–M9.
+- **Storage cost** — continuous ingestion (~300–550 events/s ≈ tens of
+  millions of events/day) would exceed BigQuery's 10 GB free tier within
+  days; collect in bounded windows (a few hours).
+- **Concurrent loads** — the staging table name `_stg_<table>` is fixed;
+  don't run two `src.warehouse load` jobs at once.
+- **Analytical views, dashboard, Docker, CI** — Phases 4–6.

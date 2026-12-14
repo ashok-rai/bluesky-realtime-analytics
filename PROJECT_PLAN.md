@@ -3,9 +3,9 @@
 End-to-end cloud data pipeline answering:
 **"How do trending topics and user engagement on Bluesky evolve over time?"**
 
-- **Status:** Phases 1–3 complete — ingestion, storage and transform are
-  implemented and verified live on GCS
-- **Last updated:** 2026-12-13
+- **Status:** Phases 1–3 complete + BigQuery warehouse layer (load/MERGE,
+  base views) implemented and verified live
+- **Last updated:** 2026-12-14
 - **Repo:** https://github.com/ashok-rai/bluesky-realtime-analytics (private)
 - **Docs:** `README.md` · `docs/project_architecture.md` ·
   `docs/WORKFLOW.md` (operations runbook) · `notebooks/NB02_pipeline_walkthrough.ipynb`
@@ -20,8 +20,8 @@ End-to-end cloud data pipeline answering:
 | Transform | pandas / pyarrow → Parquet (`posts`, `engagement_events`) | Done |
 | Processed storage | Parquet → `gs://bluesky-analytics-srh/processed/` | Done (live-verified) |
 | State | `state/cursor.json` + `state/batches.jsonl` manifest | Done |
-| Warehouse | BigQuery dataset `bluesky` (created) | Next phase |
-| Analytics | SQL views + BigQuery | Planned |
+| Warehouse | BigQuery `bluesky` — tables + base views, staging + MERGE loader | Done (live-verified) |
+| Analytics | Analytical SQL views (Phase 4) | Planned |
 | Dashboard | Streamlit on Cloud Run | Planned |
 | Deploy | Docker + Cloud Run job / scheduler | Planned |
 | CI | GitHub Actions | Planned |
@@ -35,8 +35,11 @@ flowchart LR
     BAT --> RAW[raw JSONL.gz<br/>gs://.../raw/year=/month=/day=/hour=/]
     RAW --> PROC[transform_events<br/>pandas / pyarrow]
     PROC --> PQ[Parquet<br/>gs://.../processed/&lt;table&gt;/dt=YYYY-MM-DD/]
-    PQ --> BQ[(BigQuery — next phase)]
-    BQ --> ST[Streamlit dashboard — next phase]
+    PQ --> STG[staging _stg_&lt;table&gt;<br/>WRITE_TRUNCATE]
+    STG --> BQ[(BigQuery MERGE<br/>posts + engagement_events)]
+    BQ --> V[base views]
+    V --> AN[analytical views — Phase 4]
+    AN --> ST[Streamlit dashboard — Phase 5]
 ```
 
 **Key design decisions** (details in `docs/project_architecture.md`):
@@ -80,10 +83,10 @@ checkpointing. Full details: `docs/WORKFLOW.md` §4.
 | M2 | Ingestion | Jetstream client, reconnect/backoff, cursor resume, dedup, batcher | ✅ Done |
 | M3 | Storage | Local + GCS backends, immutable writes, batch manifest | ✅ Done |
 | M4 | Transform | Parquet conversion, `run`/`process`/`retry-failed`, metrics | ✅ Done |
-| M5 | BigQuery | Parquet load → `posts`/`engagement_events`, MERGE dedup, views | ⬜ Planned |
+| M5 | BigQuery | Parquet load → `posts`/`engagement_events`, MERGE dedup, base views | ✅ Done (analytical views = Phase 4) |
 | M6 | Analytics | Topic volume, engagement rates, activity patterns | ⬜ Planned |
 | M7 | Dashboard | Streamlit on Cloud Run | ⬜ Planned |
-| M8 | Hardening | Monitoring, data-quality checks, cursor-replay fallback | ⬜ Planned |
+| M8 | Hardening | Monitoring, data-quality checks | ⬜ Planned (cursor-replay fallback done 2026-12-14) |
 | M9 | CI/CD | GitHub Actions, Dockerfile, Cloud Run job + scheduler | ⬜ Planned |
 
 ## 5. Completed work log
@@ -93,15 +96,17 @@ checkpointing. Full details: `docs/WORKFLOW.md` §4.
 | 2026-12-11 | M2–M4 local runs | ✅ | 4×20 s batches, 23 365 events @ ~390 ev/s → 2 606 posts + 22 010 engagement events |
 | 2026-12-13 | M3 GCS raw layer | ✅ | Bucket `gs://bluesky-analytics-srh` (europe-west3, UBLA, PAP enforced, 30-day raw lifecycle); SA `bluesky-pipeline@…` with `objectAdmin`. Live run: 2 raw + 4 parquet objects; read-back verified (18 287 events @ ~388–547 ev/s) |
 | 2026-12-13 | Docs | ✅ | README + `project_architecture.md` updated (implemented vs proposal), NB02 notebook added, local-only worklog `docs/PHASES_1_3.local.md` (gitignored). Repo pushed to GitHub (private). |
-| 2026-12-13 | Bug found | ⚠️ | Stale-cursor HTTP 400: cursor older than Jetstream replay window rejected on every reconnect; worker retries but collects nothing. Manual cursor reset applied; timestamp-cursor fallback is a TODO (M8). |
+| 2026-12-13 | Bug found | ⚠️→✅ | Stale-cursor HTTP 400: cursor older than Jetstream replay window rejected on every reconnect; worker retries but collects nothing. Manual cursor reset applied; **fixed in code 2026-12-14** (auto fallback to live tip). |
 | 2026-12-13 | Phase 2 close-out | ✅ | Mention facets extracted into `posts.mentions`; 47/47 tests pass. `docs/HANDOVER.md` added for Phases 4→6; README documents team split. |
+| 2026-12-14 | M5 BigQuery + fixes | ✅ | `src/warehouse.py` + `sql/` delivered: `setup` created dataset/tables/base views (europe-west3); load 1 → posts 2 008 / engagement 17 201; reload → affected_rows 0 (idempotent); post-run `--days 2` → 3 546 / 24 457. Stale-cursor fallback verified live (cursor_resets=1, ~1 s recovery). Processed objects now overwritable in GCS; dt=2026-12-13 batches reprocessed + re-uploaded (mentions drift resolved). 64 tests pass. |
 
 ## 6. Verification status
 
-- ✅ `pytest -q` — 45 offline unit tests (GCS client mocked)
+- ✅ `pytest -q` — 64 offline unit tests (GCS + BigQuery mocked)
 - ✅ Live GCS run — raw + Parquet objects confirmed in bucket
-- ⬜ BigQuery load — not started
-- ⬜ End-to-end cloud run — not started
+- ✅ BigQuery load — staging + MERGE verified idempotent live (2026-12-14)
+- ⬜ Analytical views — Phase 4
+- ⬜ Deployed end-to-end cloud run — Phase 6
 
 ## 7. Known limitations & technical debt
 
@@ -110,18 +115,23 @@ checkpointing. Full details: `docs/WORKFLOW.md` §4.
 - **Engagement join coverage ~1%** — most like/repost subjects predate the
   observation window.
 - **Topic classification ~87% `other`** — simple keyword/hashtag rules.
-- **Cursor staleness** — old cursors get HTTP 400; needs timestamp-cursor
-  fallback (M8).
+- **Cursor staleness** — handled: HTTP 400 drops the cursor and resumes at
+  the live tip (`cursor_resets` counted); events in the gap are lost.
 - **Deletes** — like/repost deletes carry no subject URI; unlikes matchable
   only downstream.
-- **BigQuery load/MERGE, views, dashboard, Docker, CI** — next phases
-  (M5–M9).
+- **Storage cost** — continuous ingestion (~300–550 events/s ≈ tens of
+  millions of events/day) exceeds BigQuery's 10 GB free tier within days;
+  collect in bounded windows (a few hours).
+- **Concurrent loads** — fixed staging table name `_stg_<table>`; run one
+  `src.warehouse load` at a time.
+- **Analytical views, dashboard, Docker, CI** — next phases (M6–M9).
 
 ## 8. Next steps
 
-1. **M5:** BigQuery load job — Parquet → `bluesky.posts` /
-   `bluesky.engagement_events`, idempotent MERGE, staging tables for deletes.
-2. **M6:** SQL views — topic volume, engagement rate, hourly/daily activity.
-3. **M7:** Streamlit dashboard reading BigQuery.
-4. **M8:** Cursor fallback, monitoring, data-quality checks.
-5. **M9:** Dockerfile, Cloud Run job + scheduler, GitHub Actions CI.
+1. **Phase 4 / M6:** Analytical SQL views on `v_posts_current` /
+   `v_engagement_net` — topic volume, engagement rate, hourly/daily activity,
+   topic growth (`LAG`), engagement by topic with coverage %.
+2. **Phase 5 / M7:** Streamlit dashboard reading BigQuery.
+3. **M8:** Monitoring, data-quality checks.
+4. **Phase 6 / M9:** Dockerfile, Cloud Run job + scheduler, GitHub Actions CI.
+| 2026-12-14 | M5 Warehouse base + cursor fix | ✅ | `src.warehouse setup|load|status`; idempotency proven (2nd load 0 rows); views live; stale cursor auto-resets (verified live, cursor_resets=1); processed objects now overwritable (mentions drift repaired). Tests 64/64. |

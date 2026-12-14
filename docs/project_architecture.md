@@ -32,8 +32,25 @@ src/state.py                        state/cursor.json + state/batches.jsonl
                                      (local, gitignored; enables resume +
                                       retry-failed)
         │
+        ▼
+src/warehouse.py                    stateless loader — list processed
+        │                            Parquet in GCS → staging _stg_<table>
+        │                            (WRITE_TRUNCATE) → idempotent MERGE →
+        │                            drop staging; every query capped by
+        │                            BQ_MAX_BYTES_BILLED
+        ▼
+BigQuery dataset `bluesky` (europe-west3, created 2026-12-14)
+  posts            PARTITION BY DATE(event_time), CLUSTER BY post_uri
+  engagement_events PARTITION BY DATE(event_time),
+                   CLUSTER BY engagement_type, subject_post_uri
+        │
+        ▼
+Base views (sql/views.sql)          v_posts_current (excludes deleted),
+                                     v_engagement_net (creates with no
+                                     later delete)
+        │
         ▼  (next phases — teammate)
-BigQuery dataset `bluesky`  →  SQL views  →  Streamlit dashboard
+Analytical SQL views  →  Streamlit dashboard
 ```
 
 ### Design decisions actually taken
@@ -51,7 +68,16 @@ BigQuery dataset `bluesky`  →  SQL views  →  Streamlit dashboard
   re-run (`python -m src.pipeline process|retry-failed`).
 - **Idempotency everywhere.** At-least-once Jetstream delivery is handled by
   inclusive-cursor duplicate skipping in `stream_events`, `event_key`
-  dedup in `transform_events`, and conditional (no-overwrite) object writes.
+  dedup in `transform_events`, conditional (no-overwrite) writes for raw,
+  and MERGE-based loading into BigQuery (re-loading the same files changes
+  nothing — verified live).
+- **Raw immutable, processed overwritable.** Raw objects use
+  `if_generation_match=0`; processed Parquet is derived data, so uploads
+  pass `overwrite=True` and reprocessing can repair GCS in place.
+- **Stale-cursor fallback.** A resume cursor outside Jetstream's bounded
+  replay window gets HTTP 400; the worker drops it and reconnects at the
+  live tip (WARNING + `cursor_resets` metric). Events in the gap are not
+  collected.
 - **Local-first.** `STORAGE_BACKEND=local` reproduces the entire pipeline
   without cloud credentials; `gcs` only changes where objects land.
 
@@ -61,6 +87,9 @@ BigQuery dataset `bluesky`  →  SQL views  →  Streamlit dashboard
 |---|---|---|---|
 | 2026-12-11 local, 4×20 s batches | 23 365 | ~390 ev/s | 2 606 posts, 22 010 engagement events |
 | 2026-12-13 GCS, 2×20 s batches | 18 287 | ~388–547 ev/s | raw + Parquet objects confirmed in `gs://bluesky-analytics-srh` |
+| 2026-12-14 BigQuery | — | — | `load --all` twice → 2nd run affects 0 rows; keys unique; views live |
+| 2026-12-14 stale cursor (live) | 7 895 | ~283–584 ev/s | old cursor rejected once → auto-reset to live tip, `cursor_resets=1` |
+| 2026-12-14 BigQuery load | — | — | `posts` 2 008 / `engagement_events` 17 201; reload → affected_rows 0 (idempotent); after a new run: 3 546 / 24 457 |
 
 Known data caveats (documented, not bugs): ~1.2% of engagement subjects
 match posts observed in-window; ~87% of posts classify as `other` under the
@@ -114,5 +143,7 @@ deterministic topic rules; like/repost deletes carry no subject URI.
 
 - Jetstream is at-least-once; `cursor` resume is inclusive, so the last seen
   event arrives again. Exactly-once is **not** claimed anywhere.
-- Reconnect policy: bounded retries with backoff (implemented); persistent
-  cursor resume: planned.
+- Reconnect policy: exponential backoff with jitter (implemented); cursor
+  resume via `payload.seq` (implemented); stale cursors (HTTP 400, outside
+  the replay window) fall back to the live tip automatically (implemented
+  2026-12-14).
