@@ -155,3 +155,67 @@ def test_stream_gives_up_after_max_reconnects(monkeypatch):
         assert metrics.reconnects == 3
 
     asyncio.run(asyncio.wait_for(main(), timeout=10))
+
+
+def test_stream_stale_cursor_falls_back_to_live(monkeypatch):
+    """A rejected resume cursor (HTTP 400) resumes from the live tip."""
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+
+    stop = asyncio.Event()
+    calls = []
+
+    def fake_connect(url, **kw):
+        calls.append(url)
+        if "cursor=" in url:
+            raise ws_exc.InvalidStatus(Response(400, "Bad Request", Headers()))
+        return FakeWS([json.dumps(make_envelope(100)),
+                       json.dumps(make_envelope(101))])
+
+    monkeypatch.setattr(jc.websockets, "connect", fake_connect)
+
+    async def main():
+        metrics = IngestionMetrics()
+        got = []
+        async for e in stream_events("h", ["app.bsky.feed.post"],
+                                     start_cursor=5, stop_event=stop,
+                                     metrics=metrics, max_reconnects=3,
+                                     ping_interval=None):
+            got.append(e)
+            if len(got) == 2:
+                stop.set()
+        return metrics, got
+
+    metrics, got = asyncio.run(asyncio.wait_for(main(), timeout=10))
+    assert "cursor=5" in calls[0]
+    assert "cursor=" not in calls[1]
+    assert metrics.cursor_resets == 1
+    assert metrics.reconnects == 0
+    assert [e["payload"]["seq"] for e in got] == [100, 101]
+
+
+def test_stream_400_without_cursor_uses_backoff(monkeypatch):
+    """A 400 without a cursor falls through to normal bounded backoff."""
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+
+    def fake_connect(url, **kw):
+        raise ws_exc.InvalidStatus(Response(400, "Bad Request", Headers()))
+
+    monkeypatch.setattr(jc.websockets, "connect", fake_connect)
+    monkeypatch.setattr(jc, "backoff_delay", lambda *a, **k: 0)
+
+    async def main():
+        metrics = IngestionMetrics()
+        got = [
+            e async for e in stream_events(
+                "h", ["app.bsky.feed.post"], metrics=metrics,
+                max_reconnects=1, ping_interval=None,
+            )
+        ]
+        return metrics, got
+
+    metrics, got = asyncio.run(asyncio.wait_for(main(), timeout=10))
+    assert got == []
+    assert metrics.cursor_resets == 0
+    assert metrics.reconnects == 2

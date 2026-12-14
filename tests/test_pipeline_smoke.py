@@ -96,3 +96,34 @@ def test_process_command(tmp_path):
     pl._cmd_process(raw, s)
     assert (tmp_path / "data" / "processed" / "posts"
             / "dt=2026-12-01" / "20261201T100000Z-101-107.parquet").exists()
+
+
+def test_gcs_backend_overwrite_flags(tmp_path, monkeypatch):
+    """Raw uploads stay immutable; processed uploads pass overwrite=True."""
+    events = fixture_events()
+
+    async def fake_stream(host, collections, **kw):
+        for e in events[:3]:
+            yield e
+
+    uploads = []
+    monkeypatch.setattr(pl, "stream_events", fake_stream)
+    monkeypatch.setattr(
+        pl, "upload_to_gcs",
+        lambda path, bucket, obj, **kw: uploads.append((obj, kw)) or True)
+
+    s = load_settings({
+        "DATA_DIR": str(tmp_path / "data"),
+        "STATE_DIR": str(tmp_path / "state"),
+        "TOPICS_FILE": str(TOPICS),
+        "BATCH_SECONDS": "0.05",
+        "BATCH_MAX_EVENTS": "100",
+        "STORAGE_BACKEND": "gcs",
+        "GCS_BUCKET": "bkt",
+    })
+    asyncio.run(pl._run(30, s))
+    assert len(uploads) == 3  # 1 raw + 2 processed
+    by_kind = {("raw" if o.startswith("raw/") else "processed"): kw
+               for o, kw in uploads}
+    assert by_kind["raw"] == {} or by_kind["raw"].get("overwrite") is not True
+    assert by_kind["processed"].get("overwrite") is True

@@ -51,3 +51,19 @@ def test_nonpositive_batch_values():
         load_settings({"BATCH_SECONDS": "0"})
     with pytest.raises(ValueError):
         load_settings({"BATCH_MAX_EVENTS": "-5"})
+
+
+def test_bq_defaults_and_overrides():
+    s = load_settings({})
+    assert s.bq_location == "europe-west3"
+    assert s.bq_max_bytes_billed == 2_000_000_000
+    s = load_settings({"BQ_LOCATION": "us-east1", "BQ_MAX_BYTES_BILLED": "500"})
+    assert s.bq_location == "us-east1"
+    assert s.bq_max_bytes_billed == 500
+
+
+def test_bq_max_bytes_billed_validation():
+    with pytest.raises(ValueError):
+        load_settings({"BQ_MAX_BYTES_BILLED": "0"})
+    with pytest.raises(ValueError):
+        load_settings({"BQ_MAX_BYTES_BILLED": "abc"})

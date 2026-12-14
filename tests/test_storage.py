@@ -72,3 +72,14 @@ def test_upload_to_gcs_already_exists(tmp_path):
     blob = client.bucket.return_value.blob.return_value
     blob.upload_from_filename.side_effect = gcp_exc.PreconditionFailed("exists")
     assert upload_to_gcs(f, "bucket", "obj", client=client) is False
+
+
+def test_upload_to_gcs_overwrite(tmp_path):
+    f = tmp_path / "o.bin"
+    f.write_bytes(b"x")
+    client = MagicMock()
+    blob = client.bucket.return_value.blob.return_value
+    assert upload_to_gcs(f, "bucket", "obj", client=client, overwrite=True) is True
+    blob.upload_from_filename.assert_called_once()
+    _, kw = blob.upload_from_filename.call_args
+    assert "if_generation_match" not in kw
