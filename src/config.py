@@ -35,7 +35,7 @@ class Settings:
     gcp_project: str | None = None
     bq_dataset: str = "bluesky"
     bq_location: str = "europe-west3"
-    bq_max_bytes_billed: int = 2_000_000_000
+    bq_max_bytes_billed: int = 500000000 #2_000_000_000
     topics_file: Path = PROJECT_ROOT / "config" / "topics.yaml"
     log_level: str = "INFO"
 
