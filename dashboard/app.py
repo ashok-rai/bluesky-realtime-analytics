@@ -1,5 +1,11 @@
+import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT_DIR = str(Path(__file__).resolve().parents[1])
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
 
 import pandas as pd
 import plotly.express as px
@@ -15,7 +21,7 @@ st.caption('Social media intelligence • Bluesky Jetstream × Google BigQuery')
 with st.sidebar:
     st.header('Dashboard settings')
     window = st.selectbox('Analysis window (minutes)', [2, 5, 15, 30, 60], index=1)
-    lookback = st.selectbox('Minimum retrieval window (minutes)', [15, 30, 60, 120, 1440], index=2)
+    lookback = st.selectbox('Minimum retrieval window (minutes)', [15, 30, 60, 120, 1440, 4320, 10080], index=5)
     language = st.selectbox('Analysis language', ['en', 'de', 'fr', 'es'])
     historical = st.checkbox('Exclude historical posts', True)
     activity = st.checkbox('Exclude high-activity accounts', True)

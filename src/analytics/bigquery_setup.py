@@ -1,7 +1,12 @@
 from google.cloud import bigquery
 from src.analytics.bigquery_loader import get_client
-
-DATASET_ID = "bluesky_analytics"
+import os
+from dotenv import load_dotenv
+ 
+load_dotenv()
+ 
+DATASET_ID = os.getenv("DATASET_ID")
+# DATASET_ID = "bluesky_analytics"
 
 F = bigquery.SchemaField
 
