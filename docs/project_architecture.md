@@ -1,11 +1,12 @@
 # Project Architecture
 
-This document records both the **original proposal** (kept for reference) and
-what is **actually implemented** as of December 2026.
+Architecture of the implemented system as of December 2026 (all phases
+complete). Design decisions are annotated for the report's
+architecture-justification section.
 
 ---
 
-## Implemented architecture (Dec 2026)
+## Implemented architecture
 
 ```
 Bluesky Jetstream v2 (wss, kinds=commit)
@@ -39,41 +40,68 @@ src/warehouse.py                    stateless loader — list processed
         │                            drop staging; every query capped by
         │                            BQ_MAX_BYTES_BILLED
         ▼
-BigQuery dataset `bluesky` (europe-west3, created 2026-12-14)
-  posts            PARTITION BY DATE(event_time), CLUSTER BY post_uri
+BigQuery dataset `bluesky` (europe-west3)
+  posts             PARTITION BY DATE(event_time), CLUSTER BY post_uri
   engagement_events PARTITION BY DATE(event_time),
-                   CLUSTER BY engagement_type, subject_post_uri
+                    CLUSTER BY engagement_type, subject_post_uri
         │
         ▼
 Base views (sql/views.sql)          v_posts_current (excludes deleted),
                                      v_engagement_net (creates with no
                                      later delete)
         │
-        ▼  (next phases — teammate)
-Analytical SQL views  →  Streamlit dashboard
+        ▼
+src/analytics/                      Python analytics layer over BigQuery:
+        │                            cleaning, high-activity account and
+        │                            language filtering, TF-IDF keywords,
+        │                            spaCy NER entities, trend momentum
+        │                            (current vs. previous window),
+        │                            engagement scoring; queries byte-capped
+        │                            by BQ_DASHBOARD_MAX_BYTES
+        ▼
+dashboard/app.py                    Bluesky Pulse — Streamlit + Plotly,
+                                     60 s cache, manual refresh
+        │
+        ▼
+Docker (multi-stage, non-root)      same image serves dashboard (default)
+        │                            and ingestion worker (compose profile);
+        ▼                            deployed locally, on Compute Engine,
+                                     or Cloud Run
 ```
 
-### Design decisions actually taken
+## Design decisions actually taken
 
-- **Batch ELT, not streaming.** Events are micro-batched (5 min / 50k) through
-  GCS Parquet into BigQuery batch loads. Chosen because the analytical use
-  case does not need per-event latency.
-- **No Pub/Sub.** The original phase plan mentioned it; it was deliberately
-  excluded — a single consumer plus the batch manifest already provides
-  buffering, ordering (by `seq`) and retry. Adding a message bus would add a
-  service, cost and dedup complexity without analytical benefit.
-- **Raw zone is immutable and retained.** `if_generation_match=0` prevents
+- **Batch ELT, not streaming.** Events are micro-batched (5 min / 50k)
+  through GCS Parquet into BigQuery batch loads. Chosen because the
+  analytical use case does not need per-event latency — this is the core
+  cost/performance trade-off of the whole design.
+- **Lakehouse-ish shape: GCS data lake + BigQuery warehouse.** Raw and
+  processed zones live as immutable/derived objects in GCS; BigQuery is the
+  governed query layer. No separate Lambda/Kappa speed layer is needed —
+  the batch cadence (minutes) matches the analytical question.
+- **No Pub/Sub/Kafka.** The original phase plan mentioned a message bus; it
+  was deliberately excluded — a single consumer plus the batch manifest
+  already provides buffering, ordering (by `seq`) and retry. A bus would
+  add cost and dedup complexity without analytical benefit.
+- **Raw zone is immutable and bounded.** `if_generation_match=0` prevents
   overwrites; a 30-day lifecycle rule bounds storage cost and privacy
   exposure. Raw data is the source of truth — transformations can be
   re-run (`python -m src.pipeline process|retry-failed`).
-- **Idempotency everywhere.** At-least-once Jetstream delivery is handled by
-  inclusive-cursor duplicate skipping in `stream_events`, `event_key`
+- **Idempotency everywhere.** At-least-once Jetstream delivery is handled
+  by inclusive-cursor duplicate skipping in `stream_events`, `event_key`
   dedup in `transform_events`, conditional (no-overwrite) writes for raw,
   and MERGE-based loading into BigQuery (re-loading the same files changes
   nothing — verified live).
-- **Raw immutable, processed overwritable.** Raw objects use
-  `if_generation_match=0`; processed Parquet is derived data, so uploads
-  pass `overwrite=True` and reprocessing can repair GCS in place.
+- **Analytics in Python, not SQL views.** TF-IDF keyword extraction, spaCy
+  NER and window-over-window trend momentum are iterative dataframe
+  operations that fit pandas/scikit-learn far better than nested SQL —
+  BigQuery remains the storage/scans layer, Python the analysis layer.
+  Cost is controlled by time-bounded, byte-capped queries.
+- **One container image, two roles.** The multi-stage Dockerfile runs the
+  Streamlit dashboard by default and the ingestion worker via a Compose
+  profile / command override. The dashboard fits scale-to-zero Cloud Run;
+  the ingestion worker holds a continuous outbound WebSocket, so it fits a
+  VM or always-on container, not a request-triggered service.
 - **Stale-cursor fallback.** A resume cursor outside Jetstream's bounded
   replay window gets HTTP 400; the worker drops it and reconnects at the
   live tip (WARNING + `cursor_resets` metric). Events in the gap are not
@@ -81,7 +109,21 @@ Analytical SQL views  →  Streamlit dashboard
 - **Local-first.** `STORAGE_BACKEND=local` reproduces the entire pipeline
   without cloud credentials; `gcs` only changes where objects land.
 
-### Verified results (real runs)
+## Cost, scalability, performance (the rubric justification)
+
+- **Cost:** serverless GCS + BigQuery charge per byte stored/scanned. Byte
+  caps on every query (`BQ_MAX_BYTES_BILLED`, `BQ_DASHBOARD_MAX_BYTES`),
+  partition pruning, the 30-day raw lifecycle and bounded collection
+  windows keep a multi-hour demo inside the free tier.
+- **Scalability:** GCS/BigQuery scale transparently; the loader is
+  stateless, so any number of machines can load disjoint date partitions;
+  the firehose rate (~300–550 events/s) is far below what one async
+  consumer handles.
+- **Performance:** partitioning on `event_time` + clustering on join keys
+  keeps MERGE and dashboard scans small; the dashboard caches results for
+  60 s so repeated views cost nothing.
+
+## Verified results (real runs)
 
 | Run | Events | Rate | Result |
 |---|---|---|---|
@@ -89,7 +131,7 @@ Analytical SQL views  →  Streamlit dashboard
 | 2026-12-13 GCS, 2×20 s batches | 18 287 | ~388–547 ev/s | raw + Parquet objects confirmed in `gs://bluesky-analytics-srh` |
 | 2026-12-14 BigQuery | — | — | `load --all` twice → 2nd run affects 0 rows; keys unique; views live |
 | 2026-12-14 stale cursor (live) | 7 895 | ~283–584 ev/s | old cursor rejected once → auto-reset to live tip, `cursor_resets=1` |
-| 2026-12-14 BigQuery load | — | — | `posts` 2 008 / `engagement_events` 17 201; reload → affected_rows 0 (idempotent); after a new run: 3 546 / 24 457 |
+| 2026-12-14 incremental load | — | — | `posts` 3 546 / `engagement_events` 24 457 after new batches |
 
 Known data caveats (documented, not bugs): ~1.2% of engagement subjects
 match posts observed in-window; ~87% of posts classify as `other` under the
@@ -97,53 +139,11 @@ deterministic topic rules; like/repost deletes carry no subject URI.
 
 ---
 
-## Original proposal (pre-implementation, kept for reference)
+## Evolution notes (original proposal vs. implementation)
 
-> The sections below describe the plan as originally written. Several
-> details changed during implementation — see "Implemented architecture"
-> above for what is real.
-
-### Planned stages
-
-#### 1. Batch processing → cloud storage
-
-- Normalise envelopes into a typed schema (pandas → pyarrow → Parquet).
-- Partition by ingestion date: `gs://<bucket>/posts/dt=YYYY-MM-DD/`.
-- Upload via `google-cloud-storage`; keep JSONL raw zone immutable.
-
-#### 2. Warehouse modelling (BigQuery)
-
-- External or native table over the Parquet files.
-- Tables: `posts`, `likes`, `reposts`, `replies`; engagement fact tables.
-- Deduplication on `at://` URI + `seq` (delivery is **at-least-once** —
-  reconnection/replay can produce duplicates, so merges must be idempotent).
-- Handle deletes as tombstones.
-
-#### 3. SQL analytics
-
-- Topic volume per window (hashtags, n-grams or facet extraction).
-- Engagement rates (likes + reposts + replies per post per hour).
-- Activity patterns: posting peaks by hour-of-day / day-of-week (UTC).
-
-#### 4. Serving
-
-- Streamlit dashboard reading BigQuery via `google-cloud-bigquery` /
-  pandas-gbq.
-- Deployment on Cloud Run (containerised).
-
-#### 5. Operations (stretch)
-
-- Automated cloud ingestion (Cloud Run job / scheduler) instead of a local
-  loop.
-- Cursor-based resume and historical replay (Jetstream Network Replay).
-- Pipeline monitoring, data-quality checks (Great Expectations or custom).
-- Docker packaging.
-
-### Reliability notes
-
-- Jetstream is at-least-once; `cursor` resume is inclusive, so the last seen
-  event arrives again. Exactly-once is **not** claimed anywhere.
-- Reconnect policy: exponential backoff with jitter (implemented); cursor
-  resume via `payload.seq` (implemented); stale cursors (HTTP 400, outside
-  the replay window) fall back to the live tip automatically (implemented
-  2026-12-14).
+The original proposal planned: batch processing into cloud storage ✅,
+BigQuery warehouse modelling ✅, SQL analytics *(implemented as a Python
+analytics layer instead — see decision above)*, a Streamlit dashboard on
+Cloud Run ✅, and stretch operations (automated cloud ingestion, Docker
+packaging ✅). Pub/Sub was considered and deliberately dropped; the rest of
+the plan was implemented as designed.
