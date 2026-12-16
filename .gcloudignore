@@ -1,0 +1,16 @@
+.gcloudignore
+.git
+.gitignore
+.venv/
+.env
+.env.*
+data/
+data_fresh/
+state/
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/
+*.parquet
+*.zip
+*.log
+application_default_credentials.json

@@ -48,7 +48,7 @@ def load_table(client, table_name, start_time, end_time, location=None):
     """
 
     config = bigquery.QueryJobConfig(
-        maximum_bytes_billed=100 * 1024 * 1024,
+        maximum_bytes_billed=250 * 1024 * 1024,
         query_parameters=[
             bigquery.ScalarQueryParameter(
                 "start_time", "TIMESTAMP", start_time
