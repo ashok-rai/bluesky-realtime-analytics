@@ -1,0 +1,15 @@
+.venv
+.git
+.env
+.env.*
+__pycache__
+*.pyc
+.pytest_cache
+.ipynb_checkpoints
+data
+data_fresh
+state
+*.parquet
+*.zip
+*.log
+application_default_credentials.json
