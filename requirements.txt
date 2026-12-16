@@ -5,3 +5,10 @@ python-dotenv==1.2.4
 PyYAML==6.0.4
 google-cloud-storage==3.17.2
 google-cloud-bigquery==3.47.1
+matplotlib==3.8.2
+scikit-learn==1.3.2
+spacy
+google-cloud-bigquery
+db-dtypes
+pyarrow
+pandas-gbq>=0.26.1
