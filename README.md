@@ -85,8 +85,7 @@ bluesky-realtime-analytics/
 ├── docs/
 │   ├── TEAM_GCP_SETUP.md     # reproduce the GCP infra step by step
 │   ├── WORKFLOW.md           # operations runbook: demo, resume, troubleshooting
-│   ├── project_architecture.md
-│   └── HANDOVER.md
+│   └── project_architecture.md
 ├── Dockerfile                # multi-stage, non-root, health-checked
 ├── compose.yaml              # dashboard service + ingestion profile
 ├── .env.example              # all configuration knobs
@@ -284,4 +283,4 @@ additionally expect a locally generated `data_fresh/` sample directory
 - [`docs/TEAM_GCP_SETUP.md`](docs/TEAM_GCP_SETUP.md) — reproduce the GCP infrastructure step by step
 - [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — operations runbook: state/resume, demo script, troubleshooting
 - [`docs/project_architecture.md`](docs/project_architecture.md) — design decisions and verified run results
-- [`docs/HANDOVER.md`](docs/HANDOVER.md) — phase handover notes
+- [`PROJECT_PLAN.md`](PROJECT_PLAN.md) — milestone tracker and work log
