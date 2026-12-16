@@ -70,10 +70,18 @@ def _ddl_columns(sql: str, table: str) -> list[str]:
 
 
 def test_ddl_column_order_matches_schemas():
-    sql = (Path(__file__).resolve().parents[1] / "sql" / "schemas.sql").read_text()
-    assert _ddl_columns(sql, "posts") == POSTS_SCHEMA.names
-    assert _ddl_columns(sql, "engagement_events") == ENGAGEMENT_SCHEMA.names
+    sql = (
+        Path(__file__).resolve().parents[1]
+        / "sql" / "schemas.sql"
+    ).read_text()
 
+    assert _ddl_columns(sql, "posts") == (
+        POSTS_SCHEMA.names + ["dt"]
+    )
+
+    assert _ddl_columns(sql, "engagement") == (
+        ENGAGEMENT_SCHEMA.names + ["dt"]
+    )
 
 # --- listing helpers --------------------------------------------------------
 

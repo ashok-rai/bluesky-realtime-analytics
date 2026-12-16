@@ -32,6 +32,11 @@ logger = logging.getLogger(__name__)
 SQL_DIR = PROJECT_ROOT / "sql"
 TABLES = ("posts", "engagement_events")
 
+BQ_TABLES = {
+    "posts": "posts",
+    "engagement_events": "engagement"
+}
+
 _DT_RE = re.compile(r"dt=(\d{4}-\d{2}-\d{2})")
 
 
@@ -148,6 +153,7 @@ def load_table(
     days: list[date],
     bq_client: Any = None,
     gcs_client: Any = None,
+    uris: list[str] | None = None,
 ) -> dict[str, Any]:
     """Stage processed objects for ``days`` and MERGE them into ``table``.
 
@@ -158,13 +164,27 @@ def load_table(
     bq = bq_client or _bq_client(settings)
     gcs = gcs_client or _gcs_client(settings)
 
-    uris = [
-        uri for day in days
-        for uri in list_processed_uris(settings, table, day, gcs)
-    ]
+    if uris is None:
+        uris = [
+            uri
+            for day in days
+            for uri in list_processed_uris(
+                settings, table, day, gcs
+            )
+        ]
+
     if not uris:
-        logger.info("No processed objects for %s over %s", table, days)
-        return {"table": table, "files": 0, "staged_rows": 0, "affected_rows": 0}
+        logger.info(
+            "No processed objects for %s over %s",
+            table, days
+        )
+
+        return {
+            "table": table,
+            "files": 0,
+            "staged_rows": 0,
+            "affected_rows": 0
+        }
 
     staging = f"_stg_{table}"
     staging_id = f"{settings.gcp_project}.{settings.bq_dataset}.{staging}"
@@ -182,6 +202,13 @@ def load_table(
 
     try:
         staged_rows = bq.get_table(staging_id).num_rows
+        if staged_rows == 0:
+            return {
+                "table": table,
+                "files": len(uris),
+                "staged_rows": 0,
+                "affected_rows": 0
+            }
         params = {
             "project": settings.gcp_project,
             "dataset": settings.bq_dataset,
@@ -233,7 +260,9 @@ def warehouse_status(settings: Settings, bq_client: Any = None) -> list[dict[str
             " MIN(event_time) AS min_event_time,"
             " MAX(event_time) AS max_event_time,"
             " MAX(ingested_at) AS last_ingested_at"
-            f" FROM `{settings.gcp_project}.{settings.bq_dataset}.{table}`",
+            f" FROM `{settings.gcp_project}.{settings.bq_dataset}.{BQ_TABLES[table]}`"
+                " WHERE event_time >= TIMESTAMP_SUB("
+                "CURRENT_TIMESTAMP(), INTERVAL 7 DAY)",
             job_config=_job_config(settings),
             location=settings.bq_location,
         ).result()

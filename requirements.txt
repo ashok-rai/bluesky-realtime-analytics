@@ -12,3 +12,5 @@ google-cloud-bigquery
 db-dtypes
 pyarrow
 pandas-gbq>=0.26.1
+streamlit
+plotly
