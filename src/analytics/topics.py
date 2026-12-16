@@ -62,15 +62,27 @@ def trending_hashtags(posts, top_n=20):
     )
 
 
+# def filter_language(posts, language="en"):
+#     return posts[
+#         posts["langs"].apply(
+#             lambda langs: any(
+#                 lang.lower().split("-")[0] == language
+#                 for lang in langs
+#             ) if langs is not None else False
+#         )
+#     ].copy()
+
+
 def filter_language(posts, language="en"):
-    return posts[
-        posts["langs"].apply(
-            lambda langs: any(
-                lang.lower().split("-")[0] == language
-                for lang in langs
-            ) if langs is not None else False
-        )
-    ].copy()
+    if posts.empty:
+        return posts.copy()
+    mask = posts["langs"].apply(
+        lambda langs: any(
+            lang.lower().split("-")[0] == language
+            for lang in langs
+        ) if langs is not None else False
+    ).astype(bool)
+    return posts.loc[mask].copy()
 
 
 def trending_keywords(posts, top_n=20, min_df=3):

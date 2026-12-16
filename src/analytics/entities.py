@@ -32,6 +32,8 @@ INVALID_ENTITIES = {
 
 
 def normalize_entities(entities):
+    if entities.empty or "entity" not in entities.columns:
+        return pd.DataFrame(columns=["post_uri", "did", "entity", "entity_type"])
     result = entities.copy()
 
     result["entity"] = result["entity"].apply(
@@ -104,12 +106,16 @@ def extract_entities(posts, nlp=None):
                     "entity_type": entity.label_
                 })
 
-    return pd.DataFrame(
-        results,
-        columns=[
-            "post_uri", "did", "entity", "entity_type"
-        ]
-    ).drop_duplicates()
+    # return pd.DataFrame(
+    #     results,
+    #     columns=[
+    #         "post_uri", "did", "entity", "entity_type"
+    #     ]
+    # ).drop_duplicates()
+    out = pd.DataFrame(results, columns=["post_uri", "did", "entity", "entity_type"])
+    if out.empty:
+        out = out.astype({"post_uri": "str", "did": "str", "entity": "str", "entity_type": "str"})
+    return out.drop_duplicates()
 
 
 def trending_entities(entities, top_n=20, entity_type=None):
