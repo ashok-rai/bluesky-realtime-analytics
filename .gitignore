@@ -21,6 +21,8 @@ logs/
 
 # Pipeline state and local outputs
 state/
+state_fresh/
+state_live/
 *.parquet
 *.jsonl.gz
 
