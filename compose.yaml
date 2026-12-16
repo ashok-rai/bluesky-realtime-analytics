@@ -1,12 +1,16 @@
 x-common: &common
   image: bluesky-analytics:1.0
-  build: .
+  build:
+    context: .
+    dockerfile: Dockerfile
+  init: true
   env_file:
     - .env
   environment:
     GOOGLE_APPLICATION_CREDENTIALS: /credentials/adc.json
+    GOOGLE_CLOUD_PROJECT: ${GCP_PROJECT}
   volumes:
-    - "${GCP_ADC_PATH}:/credentials/adc.json:ro"
+    - "${GCP_ADC_PATH:?Set GCP_ADC_PATH in .env to your gcloud ADC JSON path}:/credentials/adc.json:ro"
     - bluesky-data:/app/data
     - bluesky-state:/app/state
 
@@ -21,7 +25,7 @@ services:
   ingestion:
     <<: *common
     container_name: bluesky-ingestion
-    command: ["python", "-m", "src.pipeline", "run", "--duration", "3600"]
+    command: ["python", "-m", "src.pipeline", "run", "--duration", "86400"]
     restart: unless-stopped
     profiles:
       - ingestion

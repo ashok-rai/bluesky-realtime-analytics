@@ -30,3 +30,6 @@ notebooks/*.original.ipynb
 # Local-only working notes (never commit)
 *.local.md
 *.zip
+
+docs/report_assets/
+notebooks/*.ipynb
